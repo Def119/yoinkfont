@@ -43,6 +43,21 @@ def test_rotated_photo_with_shadow():
         assert not oriented.getexif()
 
 
+@pytest.mark.parametrize("angle", [-2, 2])
+def test_small_in_plane_rotation_preserves_generated_word_matches(angle):
+    payload, annotations = sample_page()
+    with Image.open(BytesIO(payload)) as page:
+        tilted = page.rotate(angle, Image.Resampling.BICUBIC, fillcolor=page.getpixel((0, 0)))
+    assets, info = prepare_page(png(tilted))
+    assert info["deskew_angle_deg"] == pytest.approx(-angle, abs=.25)
+    for source in assets.values():
+        with Image.open(BytesIO(source)) as image:
+            assert image.size == (info["width"], info["height"])
+    extraction = extract_page(assets["mask"], PARAGRAPH)
+    assert [word["text"] for word in extraction["words"]] == [word["text"] for word in annotations]
+    assert all(slot["selected"] for slot in extraction["glyphs"])
+
+
 @pytest.mark.parametrize("payload", [b"unreadable", png(Image.new("L", (400, 300), 255))])
 def test_invalid_photo_provides_a_retake_reason(payload):
     with pytest.raises(ImageIssue):
@@ -52,7 +67,8 @@ def test_invalid_photo_provides_a_retake_reason(payload):
 @pytest.mark.parametrize("footers", [[], ["capitals", "digits_punctuation"]])
 def test_sample_alignment_and_font_formats(footers):
     payload, annotations = sample_page(footers)
-    images, _ = prepare_page(payload)
+    images, info = prepare_page(payload)
+    assert info["deskew_angle_deg"] == 0
     extraction = extract_page(images["mask"], expected_text(footers))
     assert extraction["warnings"] == []
     assert [word["text"] for word in extraction["words"]] == [word["text"] for word in annotations]

@@ -112,14 +112,16 @@ function showRun(job) {
   page = job.result;
   const extraction = page.extraction;
   el("source").src = asset("original");
-  el("source").alt = "Uploaded page, oriented and scaled";
+  el("source").alt = page.deskew_angle_deg ? "Uploaded page with tilt corrected" : "Uploaded page, oriented and scaled";
   el("mask").src = asset("mask");
   el("mask").hidden = el("matches").hidden = el("timings").hidden = false;
   el("mask-empty").hidden = true;
   el("view").value = "original";
   el("view").disabled = false;
-  el("dimensions").textContent = page.width + " × " + page.height + " px";
-  const labels = {"orientation": "Decode", "lighting": "Normalize", "ink_mask": "Mask", "extract": "Match", "queue": "Queue"};
+  const correction = page.deskew_angle_deg ? " · Deskew " + page.deskew_angle_deg + "°" : "";
+  el("dimensions").textContent = page.width + " × " + page.height + " px" + correction;
+  const labels = {"orientation": "Decode", "lighting": "Normalize", "ink_mask": "Mask",
+    "deskew": "Deskew", "extract": "Match", "queue": "Queue"};
   const timings = {...page.timings_ms, extract: extraction.elapsed_ms, queue: (job.started - job.queued) * 1000};
   el("timings").replaceChildren();
   for (const [stage, duration] of Object.entries(timings)) {
