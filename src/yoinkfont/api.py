@@ -1,0 +1,145 @@
+from pathlib import Path
+from time import time
+from typing import Annotated
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .fixture import sample_page
+from .preprocess import MAX_BYTES
+from .prompts import PROMPT_ID, expected_text, manifest
+from .store import PHOTOS, Store
+
+
+def create_app(store: Store | None = None) -> FastAPI:
+    app = FastAPI(title="Yoinkfont", version="0.1.0")
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
+    database = store if store is not None else Store.local()
+    web = Path(__file__).with_name("web")
+    app.mount("/static", StaticFiles(directory=web), name="static")
+
+    @app.middleware("http")
+    async def check_local_origin(request: Request, call_next):
+        origin = request.headers.get("origin")
+        if (request.method in {"POST", "DELETE", "PATCH", "PUT"} and origin
+                and urlsplit(origin).netloc != request.headers.get("host")):
+            return Response("Use the local Yoinkfont origin.", status_code=403)
+        response = await call_next(request)
+        if request.url.path.startswith("/v1/projects") or request.url.path.startswith("/v1/jobs"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.get("/", include_in_schema=False)
+    def home():
+        return FileResponse(web / "index.html")
+
+    @app.get("/v1/prompts")
+    def prompts():
+        return [manifest()]
+
+    @app.get("/v1/sample")
+    def sample(footers: str = ""):
+        selected = parse_footers(footers)
+        image, _ = sample_page(selected)
+        return Response(image, media_type="image/png")
+
+    @app.post("/v1/projects", status_code=202)
+    def upload(
+        image: Annotated[UploadFile, File()],
+        prompt_id: Annotated[str, Form()] = PROMPT_ID,
+        footers: Annotated[str, Form()] = "",
+    ):
+        if prompt_id != PROMPT_ID:
+            raise HTTPException(422, "Unknown prompt. Choose a prompt listed by this service.")
+        selected = parse_footers(footers)
+        payload = image.file.read(MAX_BYTES + 1)
+        if len(payload) > MAX_BYTES:
+            raise HTTPException(413, "Use a JPEG, PNG, or WebP image under 12 MiB.")
+        is_sample = image.filename == "generated-sample.png" and payload == sample_page(selected)[0]
+        project_id, job_id = database.create(payload, selected, is_sample)
+        return {"project_id": project_id, "job_id": job_id, "status_url": f"/v1/jobs/{job_id}",
+                "source_expires_at": database.project(project_id)["expires"]}
+
+    @app.get("/v1/projects/{project_id}")
+    def project(project_id: str):
+        row = lookup_project(database, project_id)
+        return {**row, "source_available": bool(row["expires"] > time() and not row["deleted_source"])}
+
+    @app.get("/v1/jobs/{job_id}")
+    def job(job_id: str):
+        row = database.job(job_id)
+        if row is None:
+            raise HTTPException(404, "Job not found.")
+        return row
+
+    @app.get("/v1/projects/{project_id}/glyphs")
+    def glyphs(project_id: str):
+        row = lookup_project(database, project_id)
+        for item in row["jobs"]:
+            if item["kind"] == "extract" and item["status"] == "succeeded":
+                return database.job(item["id"])["result"]["extraction"]
+        raise HTTPException(409, "The extraction is not ready.")
+
+    @app.post("/v1/projects/{project_id}/compile", status_code=202)
+    def compile_project(project_id: str):
+        lookup_project(database, project_id)
+        try:
+            job_id = database.queue_compile(project_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"project_id": project_id, "job_id": job_id, "status_url": f"/v1/jobs/{job_id}"}
+
+    @app.get("/v1/projects/{project_id}/assets/{asset_name}")
+    def asset(project_id: str, asset_name: str):
+        row = lookup_project(database, project_id)
+        if asset_name in PHOTOS[1:]:
+            if row["deleted_source"] or row["expires"] <= time():
+                raise HTTPException(410, "The photo and its processed images have expired.")
+            mime, extension = "image/png", "png"
+        elif asset_name in ("ttf", "woff2", "reference"):
+            extension = "woff2" if asset_name == "reference" else asset_name
+            mime = f"font/{extension}"
+        else:
+            raise HTTPException(404, "Asset not found.")
+        payload = database.asset(project_id, asset_name)
+        if payload is None:
+            raise HTTPException(404, "Asset not found.")
+        headers = {"X-Content-Type-Options": "nosniff"}
+        if asset_name in {"ttf", "woff2"}:
+            headers["Content-Disposition"] = f'inline; filename="yoinkfont-{project_id[:12]}.{extension}"'
+        return Response(payload, media_type=mime, headers=headers)
+
+    @app.delete("/v1/projects/{project_id}/source-image", status_code=204)
+    def delete_source(project_id: str):
+        lookup_project(database, project_id)
+        database.delete(project_id, source_only=True)
+
+    @app.delete("/v1/projects/{project_id}", status_code=204)
+    def delete_project(project_id: str):
+        lookup_project(database, project_id)
+        database.delete(project_id, source_only=False)
+
+    return app
+
+
+def parse_footers(value: str) -> list[str]:
+    selected = value.split(",") if value else []
+    try:
+        expected_text(selected)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return selected
+
+
+def lookup_project(store: Store, project_id: str) -> dict:
+    row = store.project(project_id)
+    if row is None:
+        raise HTTPException(404, "Project not found.")
+    return row
+
+
+def app():
+    return create_app()

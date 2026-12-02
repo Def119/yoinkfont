@@ -1,0 +1,7 @@
+.git
+.deps
+.venv
+.taste-skill
+.pytest_cache
+.yoinkfont
+**/__pycache__

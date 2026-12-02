@@ -1,0 +1,335 @@
+const el = (id) => document.getElementById(id);
+let prompt;
+let project;
+let page;
+let report;
+let faces = [];
+
+function notice(message, error = false) {
+  el("status").textContent = message;
+  el("status").classList.toggle("error", error);
+}
+
+async function request(path, options) {
+  const response = await fetch(path, options);
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new Error(typeof data.detail === "string" ? data.detail : "The request could not be completed.");
+  }
+  if (response.status === 204) return null;
+  return response.json();
+}
+
+const asset = (name) => "/v1/projects/" + project + "/assets/" + name;
+
+async function poll(path, label) {
+  const activeProject = project;
+  while (activeProject === project) {
+    const job = await request(path);
+    if (job.status === "succeeded") return job;
+    if (job.status === "failed") throw new Error(job.error);
+    notice(label + (job.status === "queued" ? " queued." : " in progress…"));
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  throw new Error("The selected run changed.");
+}
+
+function reset() {
+  page = report = null;
+  faces.forEach((face) => document.fonts.delete(face));
+  faces = [];
+  for (const id of ["matches", "mask", "timings", "downloads", "font-panes", "source-box", "mask-box"]) el(id).hidden = true;
+  hideSelection();
+  el("source").hidden = false;
+  el("source-empty").hidden = true;
+  el("mask-empty").hidden = false;
+  el("source").src = "/v1/sample";
+  el("source").alt = "Generated print sample";
+  el("font-status").textContent = "";
+  el("dimensions").textContent = "";
+  el("compile").disabled = el("view").disabled = true;
+}
+
+function hideSelection() {
+  for (const name of ["source", "mask"]) {
+    el(name + "-box").hidden = el(name + "-baseline").hidden = true;
+  }
+  el("crop").hidden = true;
+  el("candidates").replaceChildren();
+}
+
+function showBox(box, description, selectedButton, baseline) {
+  for (const name of ["source", "mask"]) {
+    const overlay = el(name + "-box");
+    const [left, top, right, bottom] = box;
+    overlay.style.left = (100 * left / page.width) + "%";
+    overlay.style.top = (100 * top / page.height) + "%";
+    overlay.style.width = (100 * (right - left) / page.width) + "%";
+    overlay.style.height = (100 * (bottom - top) / page.height) + "%";
+    overlay.hidden = false;
+    const guide = el(name + "-baseline");
+    guide.hidden = baseline === undefined;
+    guide.style.left = overlay.style.left;
+    guide.style.width = overlay.style.width;
+    if (baseline !== undefined) guide.style.top = (100 * baseline / page.height) + "%";
+  }
+  el("selection").textContent = description;
+  selectedButton.parentElement.querySelectorAll("button[aria-pressed=true]").forEach(
+    (button) => button.setAttribute("aria-pressed", "false"));
+  selectedButton.setAttribute("aria-pressed", "true");
+}
+
+function inspectGlyph(slot, candidate, button) {
+  const word = page.extraction.words[candidate.word_id];
+  const selected = candidate.id === slot.selected ? " · selected for export" : "";
+  showBox(candidate.box, slot.character + " in “" + word.text + "”" + selected, button, candidate.baseline);
+  const mask = el("mask");
+  if (!mask.complete || !mask.naturalWidth) return;
+  const canvas = el("crop");
+  const [x, y, right, bottom] = candidate.box;
+  const w = right - x;
+  const h = bottom - y;
+  const ratio = Math.min(6, 140 / Math.max(w, h));
+  canvas.width = Math.max(1, Math.round(w * ratio));
+  canvas.height = Math.max(1, Math.round(h * ratio));
+  const context = canvas.getContext("2d");
+  context.imageSmoothingEnabled = false;
+  context.drawImage(mask, x, y, w, h, 0, 0, canvas.width, canvas.height);
+  canvas.hidden = false;
+}
+
+function token(parent, label, warning, action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.classList.toggle("needs-review", warning);
+  button.setAttribute("aria-pressed", "false");
+  button.addEventListener("click", () => action(button));
+  parent.append(button);
+}
+
+function showRun(job) {
+  page = job.result;
+  const extraction = page.extraction;
+  el("source").src = asset("original");
+  el("source").alt = "Uploaded page, oriented and scaled";
+  el("mask").src = asset("mask");
+  el("mask").hidden = el("matches").hidden = el("timings").hidden = false;
+  el("mask-empty").hidden = true;
+  el("view").value = "original";
+  el("view").disabled = false;
+  el("dimensions").textContent = page.width + " × " + page.height + " px";
+  const labels = {"orientation": "Decode", "lighting": "Normalize", "ink_mask": "Mask", "extract": "Match", "queue": "Queue"};
+  const timings = {...page.timings_ms, extract: extraction.elapsed_ms, queue: (job.started - job.queued) * 1000};
+  el("timings").replaceChildren();
+  for (const [stage, duration] of Object.entries(timings)) {
+    const row = document.createElement("div");
+    const label = document.createElement("dt");
+    const value = document.createElement("dd");
+    label.textContent = labels[stage];
+    value.textContent = Math.round(duration) + " ms";
+    row.append(label, value);
+    el("timings").append(row);
+  }
+  const ready = extraction.glyphs.filter((slot) => slot.selected).length;
+  el("coverage").textContent = ready + " of " + extraction.glyphs.length + " character slots have candidates.";
+  el("compile").disabled = !ready;
+  for (const id of ["lines", "words", "slots", "warnings"]) el(id).replaceChildren();
+  el("selection").textContent = "Choose a line, word, or letter to locate it on the page.";
+  extraction.lines.forEach((line, index) => {
+    const label = "Line " + (index + 1);
+    token(el("lines"), label, false, (button) => {
+      hideSelection();
+      showBox(line.box, label, button, line.baseline);
+    });
+  });
+  for (const word of extraction.words) {
+    token(el("words"), word.text ?? "Region " + (word.id + 1), word.status !== "proposed",
+      (button) => {
+        hideSelection();
+        showBox(word.box, (word.text || "Unmatched region") + " · " + word.status, button);
+      });
+  }
+  for (const slot of extraction.glyphs) {
+    token(el("slots"), slot.character, !slot.selected, (button) => {
+      hideSelection();
+      if (!slot.selected) {
+        el("selection").textContent = "No usable crop for “" + slot.character + "”.";
+        return;
+      }
+      inspectGlyph(slot, slot.candidates.find((candidate) => candidate.id === slot.selected), button);
+      if (slot.candidates.length > 1) {
+        for (const candidate of slot.candidates) {
+          const word = extraction.words[candidate.word_id];
+          token(el("candidates"), word.text + " · " + (word.id + 1), false, (choice) => {
+            inspectGlyph(slot, candidate, choice);
+          });
+        }
+      }
+    });
+  }
+  for (const warning of extraction.warnings) {
+    const paragraph = document.createElement("p");
+    paragraph.textContent = warning;
+    el("warnings").append(paragraph);
+  }
+  if (ready) {
+    const warning = extraction.warnings[0];
+    notice(warning ? "Extraction complete with warnings. " + warning
+      : "Extraction complete. Inspect a match or compile the font.");
+  } else {
+    const mismatch = extraction.words.length !== extraction.expected_words.length;
+    const reason = mismatch
+      ? "Found " + extraction.words.length + " regions for " + extraction.expected_words.length + " prompt words. "
+      : "The detected ink could not be matched to individual letters. ";
+    notice("No letter matches for this page. " + reason +
+      "Upload a clear photo of the full prompt. Leave visibly larger gaps between words than between letters.", true);
+  }
+}
+
+function renderText() {
+  for (const id of ["render", "reference"]) {
+    const paragraph = el(id);
+    paragraph.textContent = el("text").value;
+    paragraph.style.fontSize = el("size").value + "px";
+  }
+  if (report) {
+    const gaps = [...new Set([...el("text").value].filter(
+      (char) => !/\s/.test(char) && report.characters[char] !== "extracted"))];
+    el("font-status").textContent = "Compiled in " + report.elapsed_ms + " ms · WOFF2 " +
+      report.sizes.woff2 + " bytes" + (gaps.length ? " · Uses fallback for " + gaps.join(" ") : "");
+  }
+}
+
+async function showFont(job) {
+  report = job.result;
+  const extracted = new FontFace("Yoinkfont-" + project, "url(" + asset("woff2") + ")");
+  await extracted.load();
+  document.fonts.add(extracted);
+  faces.push(extracted);
+  el("render").style.fontFamily = '"' + extracted.family + '", sans-serif';
+  el("reference-panel").hidden = true;
+  if (report.reference) {
+    const reference = new FontFace("Reference-" + project, "url(" + asset("reference") + ")");
+    await reference.load();
+    document.fonts.add(reference);
+    faces.push(reference);
+    el("reference").style.fontFamily = '"' + reference.family + '", sans-serif';
+    el("reference-panel").hidden = false;
+  }
+  el("font-panes").hidden = el("downloads").hidden = false;
+  el("downloads").replaceChildren();
+  const css = '@font-face {\n  font-family: "' + report.family + '";\n  src: url("yoinkfont.woff2") format("woff2");\n}\n';
+  const files = {"ttf": asset("ttf"), "woff2": asset("woff2"),
+    "json": "data:application/json," + encodeURIComponent(JSON.stringify(report, null, 2)),
+    "css": "data:text/css," + encodeURIComponent(css)};
+  for (const [ext, url] of Object.entries(files)) {
+    const link = document.createElement("a");
+    link.className = "download";
+    link.textContent = ext === "json" ? "Coverage report" : ext.toUpperCase();
+    link.href = url;
+    link.download = "yoinkfont." + ext;
+    el("downloads").append(link);
+  }
+  renderText();
+}
+
+async function readProject() {
+  const state = await request("/v1/projects/" + project);
+  for (const input of el("footers").querySelectorAll("input")) {
+    input.checked = state.footers.includes(input.value);
+  }
+  el("remove").hidden = false;
+  if (state.source_available) {
+    const extraction = state.jobs.find((job) => job.kind === "extract");
+    await poll("/v1/jobs/" + extraction.id, "Extraction").then(showRun);
+  } else {
+    el("source").hidden = true;
+    el("source-empty").hidden = false;
+    notice("The source photo has expired or was removed.");
+  }
+  const compiled = state.jobs.find((job) => job.kind === "compile");
+  if (compiled) await poll("/v1/jobs/" + compiled.id, "Compilation").then(showFont);
+}
+
+async function start(useSample) {
+  const file = el("photo").files[0];
+  if (!useSample && !file) return notice("Select a photo first.", true);
+  el("submit").disabled = el("sample").disabled = el("remove").hidden = true;
+  project = null;
+  history.replaceState(null, "", location.pathname);
+  reset();
+  notice("Uploading page…");
+  try {
+    const footers = [...el("footers").querySelectorAll("input:checked")].map((input) => input.value).join(",");
+    const data = new FormData();
+    data.append("prompt_id", prompt.id);
+    data.append("footers", footers);
+    if (useSample) {
+      const sample = await fetch("/v1/sample?footers=" + encodeURIComponent(footers));
+      if (!sample.ok) throw new Error("Could not load the generated sample.");
+      data.append("image", await sample.blob(), "generated-sample.png");
+    } else {
+      data.append("image", file);
+    }
+    const created = await request("/v1/projects", {method: "POST", body: data});
+    project = created.project_id;
+    history.replaceState(null, "", "?project=" + project);
+    await readProject();
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    el("submit").disabled = el("sample").disabled = false;
+  }
+}
+
+el("upload").addEventListener("submit", (event) => { event.preventDefault(); start(false); });
+el("sample").addEventListener("click", () => start(true));
+el("view").addEventListener("change", () => { el("source").src = asset(el("view").value); });
+el("text").addEventListener("input", renderText);
+el("size").addEventListener("change", renderText);
+el("compile").addEventListener("click", async () => {
+  el("compile").disabled = el("sample").disabled = el("submit").disabled = el("remove").disabled = true;
+  try {
+    const job = await request("/v1/projects/" + project + "/compile", {method: "POST"});
+    await poll(job.status_url, "Compilation").then(showFont);
+    notice("Font compiled. Type a new sentence or download the files.");
+  } catch (error) {
+    el("font-status").textContent = error.message;
+    notice(error.message, true);
+    el("compile").disabled = false;
+  } finally {
+    el("sample").disabled = el("submit").disabled = el("remove").disabled = false;
+  }
+});
+el("remove").addEventListener("click", async () => {
+  if (!window.confirm("Delete this project and its files?")) return;
+  try {
+    await request("/v1/projects/" + project, {method: "DELETE"});
+    project = null;
+    history.replaceState(null, "", location.pathname);
+    reset();
+    el("remove").hidden = true;
+    notice("Project deleted.");
+  } catch (error) { notice(error.message, true); }
+});
+
+try {
+  [prompt] = await request("/v1/prompts");
+  el("prompt").textContent = prompt.text;
+  el("text").value = prompt.specimen;
+  for (const footer of prompt.footers) {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.value = footer.id;
+    label.append(input, " " + footer.text);
+    el("footers").append(label);
+  }
+  project = new URLSearchParams(location.search).get("project");
+  if (project) await readProject();
+} catch (error) {
+  notice(error.message, true);
+} finally {
+  el("sample").disabled = el("submit").disabled = !prompt;
+}

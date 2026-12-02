@@ -1,0 +1,137 @@
+from io import BytesIO
+from string import ascii_lowercase, ascii_uppercase
+
+import numpy as np
+import pytest
+from fontTools.ttLib import TTFont
+from PIL import Image, ImageDraw
+
+from yoinkfont.alignment import align_spans
+from yoinkfont.compiler import compile_font, reference_extraction, trace_glyph
+from yoinkfont.extract import extract_page, find_line_spans
+from yoinkfont.fixture import sample_page
+from yoinkfont.preprocess import ImageIssue, png, prepare_page
+from yoinkfont.prompts import PARAGRAPH, coverage, expected_text
+
+
+def test_base_prompt_and_optional_coverage():
+    assert len(PARAGRAPH.split()) == 37
+    counts = coverage(PARAGRAPH)
+    assert all(counts[letter] >= 2 for letter in ascii_lowercase)
+    assert set(counts).intersection(ascii_uppercase) == set("CEILMT")
+    text = expected_text(["digits_punctuation", "capitals"])
+    assert text.splitlines()[0] == PARAGRAPH
+    assert set(ascii_uppercase + "0123456789").issubset(coverage(text))
+    with pytest.raises(ValueError):
+        expected_text(["capitals", "capitals"])
+
+
+def test_rotated_photo_with_shadow():
+    payload, _ = sample_page()
+    with Image.open(BytesIO(payload)) as image:
+        multiplier = np.linspace(0.56, 1, image.width)[None, :, None]
+        pixels = (np.asarray(image) * multiplier).astype(np.uint8)
+        rotated = Image.fromarray(pixels).transpose(Image.Transpose.ROTATE_90)
+        exif = rotated.getexif()
+        exif[274] = 6
+        buffer = BytesIO()
+        rotated.save(buffer, "JPEG", exif=exif.tobytes())
+        images, info = prepare_page(buffer.getvalue())
+        assert (info["width"], info["height"]) == image.size
+    assert info["ink_fraction"] > .03
+    with Image.open(BytesIO(images["original"])) as oriented:
+        assert not oriented.getexif()
+
+
+@pytest.mark.parametrize("payload", [b"unreadable", png(Image.new("L", (400, 300), 255))])
+def test_invalid_photo_provides_a_retake_reason(payload):
+    with pytest.raises(ImageIssue):
+        prepare_page(payload)
+
+
+@pytest.mark.parametrize("footers", [[], ["capitals", "digits_punctuation"]])
+def test_sample_alignment_and_font_formats(footers):
+    payload, annotations = sample_page(footers)
+    images, _ = prepare_page(payload)
+    extraction = extract_page(images["mask"], expected_text(footers))
+    assert extraction["warnings"] == []
+    assert [word["text"] for word in extraction["words"]] == [word["text"] for word in annotations]
+    for slot in extraction["glyphs"]:
+        assert slot["selected"]
+        for candidate in slot["candidates"]:
+            word_id, offset = map(int, candidate["id"].split("-"))
+            label = annotations[word_id]["letters"][offset]
+            assert label["character"] == slot["character"]
+            assert all(abs(actual - expected) < 5
+                       for actual, expected in zip(candidate["box"], label["box"]))
+    assets, report = compile_font(images["mask"], extraction)
+    reference, _ = compile_font(images["mask"], reference_extraction(annotations))
+    with TTFont(BytesIO(assets["ttf"])) as ttf, TTFont(BytesIO(assets["woff2"])) as woff2:
+        assert ttf.getBestCmap() == woff2.getBestCmap()
+        assert ttf["hmtx"].metrics == woff2["hmtx"].metrics
+        assert ttf["glyf"][ttf.getBestCmap()[ord("g")]].yMin < 0
+        assert ttf["glyf"][ttf.getBestCmap()[ord("o")]].numberOfContours == 2
+    assert reference["woff2"]
+    assert set(report["characters"].values()) == {"extracted"}
+
+
+def test_trace_preserves_hole_and_disconnected_ink():
+    mask = Image.new("L", (40, 40), 255)
+    draw = ImageDraw.Draw(mask)
+    draw.ellipse((8, 12, 28, 34), fill=0)
+    draw.ellipse((12, 16, 24, 30), fill=255)
+    draw.rectangle((16, 1, 20, 5), fill=0)
+    glyph = trace_glyph(mask, 20, 34)
+    assert glyph.numberOfContours == 3
+
+
+def test_page_edges_and_specks_do_not_join_text_lines():
+    ink = np.zeros((500, 360), dtype=bool)
+    ink[50:90, 25:310] = True
+    ink[160:203, 25:310] = True
+    ink[299:345, 25:140] = True
+    ink[65:320, 2:6] = True
+    ink[8:370, -4:] = True
+    ink[123:126, 160:163] = True
+    ink[48:50, 144] = True
+
+    assert find_line_spans(ink) == [(48, 90), (160, 203), (299, 345)]
+
+
+def test_omitted_word_does_not_shift_later_glyphs():
+    payload, annotations = sample_page()
+    omitted = next(word for word in annotations if word["text"] == "joyful")
+    with Image.open(BytesIO(payload)) as page:
+        draw = ImageDraw.Draw(page)
+        for letter in omitted["letters"]:
+            draw.rectangle(letter["box"], fill=page.getpixel((0, 0)))
+        images, _ = prepare_page(png(page))
+    extraction = extract_page(images["mask"], PARAGRAPH)
+    assert extraction["warnings"] == ["Likely omitted prompt word: joyful."]
+    assert not any(word["text"] == "joyful" for word in extraction["words"])
+    for word in ("laugh", "felt", "people."):
+        expected = next(item for item in annotations if item["text"] == word)
+        match = next(item for item in extraction["words"] if item["text"] == word)
+        assert abs(match["box"][0] - expected["letters"][0]["box"][0]) < 6
+        assert match["status"] == "proposed"
+
+
+def test_equally_plausible_omission_does_not_label_ambiguous_word():
+    lines = [[(0, 5), (10, 15), (20, 25)],
+             [(x, x + 4) for x in range(0, 120, 8)]]
+    expected = ["cat", "dog", "abcdefghijklmno"]
+    matches, skipped = align_spans(lines, expected)
+    assert matches[0].line == 0
+    assert not matches[0].certain
+    assert matches[1].line == 1
+    assert matches[1].certain
+    assert skipped == []
+
+
+def test_mismatched_prompt_withholds_positional_labels():
+    payload, _ = sample_page()
+    images, _ = prepare_page(payload)
+    result = extract_page(images["mask"], PARAGRAPH.replace("bright ", ""))
+    assert any("37 word regions" in warning for warning in result["warnings"])
+    assert all(word["text"] is None for word in result["words"])
+    assert not any(slot["selected"] for slot in result["glyphs"])

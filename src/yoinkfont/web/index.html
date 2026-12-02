@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Yoinkfont · Local testbed</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" type="module"></script>
+</head>
+<body>
+  <header class="bar"><a href="/" class="brand"><strong>Yoinkfont</strong></a><span>Local testbed</span></header>
+  <div class="frame">
+    <aside>
+      <nav aria-label="Workspace">
+        <a href="#capture">Capture</a><a href="#inspect">Inspect run</a><a href="#specimen">Font specimen</a>
+      </nav>
+    </aside>
+    <main>
+      <section id="capture" aria-labelledby="title">
+        <div class="headline"><h1>Handwriting testbed</h1><a href="/docs">API reference</a></div>
+        <div class="capture">
+          <div>
+            <h2>Copy the prompt</h2>
+            <p id="prompt">Loading prompt…</p>
+            <div id="footers"></div>
+          </div>
+          <form id="upload">
+            <h2>Run an extraction</h2>
+            <p class="help">Use one clear photo of plain, unlined paper.</p>
+            <label for="photo">Handwriting photo</label>
+            <input id="photo" name="image" type="file" accept="image/jpeg,image/png,image/webp">
+            <div class="actions">
+              <button type="submit" id="submit" disabled>Upload photo</button>
+              <button type="button" id="sample" class="secondary" disabled>Try generated sample</button>
+            </div>
+          </form>
+        </div>
+      </section>
+      <section id="inspect" aria-labelledby="inspect-title">
+        <div class="headline"><h2 id="inspect-title">Inspect run</h2><button class="secondary" id="remove" hidden>Delete project</button></div>
+        <p id="status" class="status" role="status" aria-live="polite">Choose a photo or run the generated print sample.</p>
+        <div class="panes">
+          <article>
+            <div class="headline"><h3>Source page</h3>
+              <label class="view-label">View <select id="view" aria-label="Source view" disabled><option value="original">Photo</option><option value="normalized">Normalized</option></select></label>
+            </div>
+            <div class="paper"><img id="source" src="/v1/sample" alt="Generated print sample">
+              <p id="source-empty" hidden>The source photo is unavailable.</p>
+              <span id="source-box" class="box" hidden></span><span id="source-baseline" class="baseline" hidden></span></div>
+          </article>
+          <article>
+            <div class="headline"><h3>Ink mask</h3><span id="dimensions"></span></div>
+            <div class="paper"><p id="mask-empty">The processed ink will appear here.</p>
+              <img id="mask" alt="Extracted ink mask" hidden><span id="mask-box" class="box" hidden></span>
+              <span id="mask-baseline" class="baseline" hidden></span></div>
+          </article>
+        </div>
+        <dl id="timings" class="timings" hidden></dl>
+        <details id="matches" hidden><summary>Prompt matches and letters</summary>
+          <p id="coverage"></p>
+          <h3>Detected lines</h3>
+          <div id="lines" class="tokens" aria-label="Detected lines"></div>
+          <h3>Word regions</h3>
+          <div id="words" class="tokens" aria-label="Matched word regions"></div>
+          <div id="slots" class="tokens" aria-label="Letter slots"></div>
+          <p id="selection" class="help" aria-live="polite"></p>
+          <div id="candidates" class="tokens" aria-label="Candidate occurrences"></div>
+          <canvas id="crop" role="img" aria-label="Magnified ink crop" hidden></canvas>
+          <div id="warnings"></div>
+        </details>
+      </section>
+      <section id="specimen" aria-labelledby="specimen-title">
+        <div class="headline"><h2 id="specimen-title">Font specimen</h2><button id="compile" disabled>Compile font</button></div>
+        <label for="text">Try new text</label>
+        <textarea id="text" rows="2">I will remember the little things.</textarea>
+        <label class="view-label">Size <select id="size"><option>14</option><option selected>16</option><option>32</option><option>48</option></select> px</label>
+        <div class="panes" id="font-panes" hidden>
+          <article><h3>Extracted font</h3><p id="render" class="specimen"></p></article>
+          <article id="reference-panel" hidden><h3>Reference crops</h3><p id="reference" class="specimen"></p></article>
+        </div>
+        <p id="font-status" role="status"></p>
+        <div id="downloads" class="actions" hidden></div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

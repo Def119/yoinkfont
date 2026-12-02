@@ -1,0 +1,9 @@
+.deps/
+.venv/
+.taste-skill/
+.pytest_cache/
+__pycache__/
+*.egg-info/
+.yoinkfont/
+build/
+dist/

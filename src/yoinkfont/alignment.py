@@ -1,0 +1,101 @@
+"""Match separated ink spans to prompt words while accounting for line breaks."""
+
+from collections import defaultdict
+from functools import lru_cache
+from math import inf
+from statistics import median
+from typing import NamedTuple
+
+
+class WordMatch(NamedTuple):
+    line: int
+    start: int
+    end: int
+    word: int
+    certain: bool = False
+
+
+def align_spans(
+    lines: list[list[tuple[int, int]]], expected: list[str],
+) -> tuple[list[WordMatch], list[str]]:
+    """Try a complete page match with at most one omitted prompt word."""
+    expected_letters = sum(map(len, expected))
+    found = sum(map(len, lines))
+    if not 0.85 * expected_letters <= found <= expected_letters:
+        return [], []
+
+    gaps = []
+    for spans in lines:
+        distances = [right[0] - left[1] for left, right in zip(spans, spans[1:])]
+        typical = max(1, median(distances)) if distances else 1
+        gaps.append([gap / typical for gap in distances])
+
+    def advance(line, offset, word, omitted):
+        while line < len(lines) and offset == len(lines[line]):
+            line, offset = line + 1, 0
+        return line, offset, word, omitted
+
+    def transitions(state):
+        line, offset, word, omitted = state
+        if word == len(expected):
+            return
+        if not omitted:
+            yield advance(line, offset, word + 1, True), None, 2.0
+        if line == len(lines):
+            return
+        token = expected[word]
+        # Final punctuation can share ink with a letter or be omitted by the writer.
+        plain_length = max(1, len(token.rstrip(".,")))
+        for count in range(max(1, plain_length - 1), len(token) + 2):
+            end = offset + count
+            if end > len(lines[line]):
+                break
+            count_cost = 1.5 * min(abs(count - len(token)), abs(count - plain_length) + .3)
+            inner_gap_cost = sum(max(0, gap - 1.35) for gap in gaps[line][offset:end - 1])
+            boundary_cost = max(0, 1.5 - gaps[line][end - 1]) * 1.5 if end < len(lines[line]) else 0
+            yield (advance(line, end, word + 1, omitted),
+                   WordMatch(line, offset, end, word), count_cost + inner_gap_cost + boundary_cost)
+
+    @lru_cache(maxsize=None)
+    def best(state):
+        line, _, word, _ = state
+        if word == len(expected):
+            return (0 if line == len(lines) else inf), None
+        best_cost, step = inf, None
+        for next_state, match, cost in transitions(state):
+            total = cost + best(next_state)[0]
+            if total < best_cost:
+                best_cost, step = total, (next_state, match, cost)
+        return best_cost, step
+
+    first = advance(0, 0, 0, False)
+    total, step = best(first)
+    if total > max(2.0, 0.4 * len(expected)):
+        return [], []
+
+    # Track near-best alternatives at each word. Only propose an assignment
+    # when every plausible path selects the same ink span for that word.
+    choices = defaultdict(set)
+    frontier = {first: 0.0}
+    for word in range(len(expected)):
+        next_frontier = {}
+        for state, spent in frontier.items():
+            for next_state, match, cost in transitions(state):
+                prefix = spent + cost
+                if prefix + best(next_state)[0] <= total + .4:
+                    choices[word].add(match)
+                    next_frontier[next_state] = min(prefix, next_frontier.get(next_state, inf))
+        frontier = next_frontier
+
+    matches, skipped = [], []
+    state = first
+    while step is not None:
+        next_state, match, _ = step
+        word = state[2]
+        if match is not None:
+            matches.append(match._replace(certain=choices[word] == {match}))
+        elif choices[word] == {None}:
+            skipped.append(expected[word])
+        state = next_state
+        _, step = best(state)
+    return matches, skipped

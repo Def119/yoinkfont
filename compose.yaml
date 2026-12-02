@@ -1,0 +1,16 @@
+services:
+  api:
+    build: .
+    image: yoinkfont-local
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - projects:/data
+  worker:
+    build: .
+    image: yoinkfont-local
+    command: ["python", "-m", "yoinkfont.worker"]
+    volumes:
+      - projects:/data
+volumes:
+  projects:

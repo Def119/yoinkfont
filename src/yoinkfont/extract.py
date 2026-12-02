@@ -1,0 +1,149 @@
+from io import BytesIO
+from time import perf_counter
+
+import numpy as np
+from PIL import Image
+
+from .alignment import align_spans
+
+
+def runs(occupied: np.ndarray) -> list[tuple[int, int]]:
+    edges = np.flatnonzero(np.diff(np.pad(occupied.astype(np.int8), 1)))
+    return list(zip(edges[::2].tolist(), edges[1::2].tolist()))
+
+
+def merge_runs(spans: list[tuple[int, int]], gap: int) -> list[tuple[int, int]]:
+    merged = []
+    for start, end in spans:
+        if merged and start - merged[-1][1] <= gap:
+            merged[-1] = merged[-1][0], end
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def find_line_spans(ink: np.ndarray) -> list[tuple[int, int]]:
+    height, width = ink.shape
+    # Keep border shadows out of the row projection. The subsequent glyph crops
+    # still use the full-width mask.
+    margin = round(width * 0.025)
+    row_ink = ink[:, margin:width - margin].sum(axis=1)
+    gap = min(22, max(9, round(height * 0.009)))
+    minimum_height = max(4, round(height * 0.006))
+    bands = merge_runs(runs(row_ink >= 3), gap)
+    # Retain adjacent thin strokes without letting them join two lines.
+    spans = []
+    for index, (top, bottom) in enumerate(bands):
+        if bottom - top < minimum_height:
+            continue
+        previous_end = bands[index - 1][1] if index else 0
+        next_start = bands[index + 1][0] if index + 1 < len(bands) else height
+        while top > max(previous_end, bands[index][0] - 4) and row_ink[top - 1]:
+            top -= 1
+        while bottom < min(next_start, bands[index][1] + 4) and row_ink[bottom]:
+            bottom += 1
+        spans.append((top, bottom))
+    return spans
+
+
+def find_character_spans(strip: np.ndarray) -> list[tuple[int, int]]:
+    height, width = strip.shape
+    support = strip.sum(axis=0)
+    spans = []
+    for left, right in runs(support >= 2):
+        if support[left:right].sum() < max(3, round(height * .42)):
+            continue
+        near_edge = left < width * .024 or right > width * .985
+        if near_edge and right - left < height * .24:
+            continue
+        spans.append((left, right))
+    return merge_runs(spans, max(1, round(height * .035)))
+
+
+def extract_page(mask_png: bytes, text: str) -> dict:
+    started = perf_counter()
+    with Image.open(BytesIO(mask_png)) as page:
+        ink = np.asarray(page.convert("L")) < 128
+    line_spans = find_line_spans(ink)
+    lines, words, slots = [], [], {char: [] for char in sorted(set("".join(text.split())))}
+    detected, strips = [], []
+    expected = text.split()
+    for top, bottom in line_spans:
+        height = bottom - top
+        strip = ink[top:bottom]
+        if not strip.any():
+            continue
+        columns = runs(strip.any(axis=0))
+        word_spans = merge_runs(columns, max(7, round(height * 0.47)))
+        # The median bottom of narrow runs is a first estimate of the writing line.
+        bottoms = [np.where(strip[:, x0:x1])[0].max() + top + 1
+                   for x0, x1 in columns]
+        baseline = int(np.median(bottoms))
+        lines.append({"box": [columns[0][0], top, columns[-1][1], bottom],
+                      "baseline": baseline})
+        strips.append((top, bottom, baseline))
+        for left, right in word_spans:
+            detected.append((left, top, right, bottom, baseline, None, None))
+    usable_alignment = len(detected) == len(expected)
+    skipped = []
+    used_fallback = False
+    if not usable_alignment:
+        character_spans = [find_character_spans(ink[top:bottom]) for top, bottom, _ in strips]
+        matches, skipped = align_spans(character_spans, expected)
+        if matches:
+            used_fallback = True
+            detected = []
+            for match in matches:
+                top, bottom, baseline = strips[match.line]
+                parts = character_spans[match.line][match.start:match.end]
+                left, right = parts[0][0], parts[-1][1]
+                token = expected[match.word] if match.certain else None
+                detected.append((left, top, right, bottom, baseline, token,
+                                 [(start - left, end - left) for start, end in parts]))
+
+    for index, (left, top, right, bottom, baseline, token, parts) in enumerate(detected):
+        word = {"id": index, "box": [left, top, right, bottom], "text": None,
+                "status": "unmatched"}
+        words.append(word)
+        if usable_alignment:
+            token = expected[index]
+        if token is None:
+            continue
+        word["text"] = token
+        strip = ink[top:bottom, left:right]
+        if parts is None:
+            parts = [(0, right - left)] if len(token) == 1 else runs(strip.any(axis=0))
+        if len(parts) != len(token):
+            word["status"] = "review"
+            continue
+        word["status"] = "proposed"
+        for offset, (char, (x0, x1)) in enumerate(zip(token, parts)):
+            yy = np.where(strip[:, x0:x1])[0]
+            slots[char].append({
+                "id": f"{index}-{offset}",
+                "box": [x0 + left, int(yy.min()) + top, x1 + left, int(yy.max()) + top + 1],
+                "baseline": baseline,
+                "word_id": index,
+            })
+    warnings = []
+    if skipped:
+        warnings.append("Likely omitted prompt word: " + ", ".join(skipped) + ".")
+    if used_fallback and any(word["status"] == "unmatched" for word in words):
+        warnings.append("Some word labels were withheld because more than one alignment fit the ink.")
+    if not usable_alignment and not used_fallback:
+        warnings.append(
+            f"Found {len(detected)} word regions for {len(expected)} expected words. "
+            "Check the prompt, framing, and spacing between words."
+        )
+    if any(word["status"] == "review" for word in words):
+        warnings.append("Some word regions could not be split into the expected letters and punctuation.")
+    return {
+        "lines": lines,
+        "words": words,
+        "expected_words": expected,
+        "glyphs": [{"character": char, "candidates": candidates,
+                    "selected": candidates[0]["id"] if candidates else None}
+                   for char, candidates in slots.items()],
+        "warnings": warnings,
+        "elapsed_ms": round((perf_counter() - started) * 1000, 1),
+    }
