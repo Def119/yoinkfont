@@ -4,6 +4,8 @@ let project;
 let page;
 let report;
 let faces = [];
+let sourceAvailable = false;
+let sourceExpiryTimer;
 
 function notice(message, error = false) {
   el("status").textContent = message;
@@ -36,6 +38,9 @@ async function poll(path, label) {
 
 function reset() {
   page = report = null;
+  sourceAvailable = false;
+  clearTimeout(sourceExpiryTimer);
+  el("source-retention").hidden = true;
   faces.forEach((face) => document.fonts.delete(face));
   faces = [];
   for (const id of ["matches", "mask", "timings", "downloads", "font-panes", "source-box", "mask-box"]) el(id).hidden = true;
@@ -43,11 +48,62 @@ function reset() {
   el("source").hidden = false;
   el("source-empty").hidden = true;
   el("mask-empty").hidden = false;
+  el("mask-empty").textContent = "The processed ink will appear here.";
+  el("mask").removeAttribute("src");
   el("source").src = "/v1/sample";
   el("source").alt = "Generated print sample";
   el("font-status").textContent = "";
   el("dimensions").textContent = "";
   el("compile").disabled = el("view").disabled = true;
+}
+
+function showUnavailableSource(removed) {
+  sourceAvailable = false;
+  page = null;
+  hideSelection();
+  for (const id of ["source", "mask"]) {
+    el(id).hidden = true;
+    el(id).removeAttribute("src");
+  }
+  el("crop").width = 0;
+  el("source-empty").hidden = el("mask-empty").hidden = false;
+  el("mask-empty").textContent = "The ink mask is unavailable.";
+  el("matches").hidden = el("timings").hidden = true;
+  el("dimensions").textContent = "";
+  el("compile").disabled = el("view").disabled = true;
+  notice(removed ? "The source photo was removed." : "The source photo has expired.");
+}
+
+function showSourceRetention(state) {
+  clearTimeout(sourceExpiryTimer);
+  const retention = el("source-retention");
+  retention.hidden = false;
+  sourceAvailable = state.source_available;
+  if (state.deleted_source) {
+    retention.textContent = "Source photo and ink mask removed.";
+    showUnavailableSource(true);
+    return;
+  }
+
+  const expiry = new Date(state.expires * 1000);
+  const time = document.createElement("time");
+  time.dateTime = expiry.toISOString();
+  time.textContent = new Intl.DateTimeFormat(undefined, {
+    year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+    timeZoneName: "short"
+  }).format(expiry);
+
+  const expire = () => {
+    retention.replaceChildren("Source photo and ink mask expired on ", time, ".");
+    showUnavailableSource(false);
+  };
+  if (sourceAvailable) {
+    retention.replaceChildren("Source photo and ink mask expire on ", time, ".");
+    // The service assigns a 24-hour source lifetime, within the browser timer range.
+    sourceExpiryTimer = setTimeout(expire, Math.max(0, expiry.getTime() - Date.now()));
+  } else {
+    expire();
+  }
 }
 
 function hideSelection() {
@@ -245,13 +301,11 @@ async function readProject() {
     input.checked = state.footers.includes(input.value);
   }
   el("remove").hidden = false;
-  if (state.source_available) {
+  showSourceRetention(state);
+  if (sourceAvailable) {
     const extraction = state.jobs.find((job) => job.kind === "extract");
-    await poll("/v1/jobs/" + extraction.id, "Extraction").then(showRun);
-  } else {
-    el("source").hidden = true;
-    el("source-empty").hidden = false;
-    notice("The source photo has expired or was removed.");
+    const job = await poll("/v1/jobs/" + extraction.id, "Extraction");
+    if (sourceAvailable) showRun(job);
   }
   const compiled = state.jobs.find((job) => job.kind === "compile");
   if (compiled) await poll("/v1/jobs/" + compiled.id, "Compilation").then(showFont);
@@ -298,11 +352,11 @@ el("compile").addEventListener("click", async () => {
   try {
     const job = await request("/v1/projects/" + project + "/compile", {method: "POST"});
     await poll(job.status_url, "Compilation").then(showFont);
-    notice("Font compiled. Type a new sentence or download the files.");
+    if (sourceAvailable) notice("Font compiled. Type a new sentence or download the files.");
   } catch (error) {
     el("font-status").textContent = error.message;
     notice(error.message, true);
-    el("compile").disabled = false;
+    el("compile").disabled = !sourceAvailable;
   } finally {
     el("sample").disabled = el("submit").disabled = el("remove").disabled = false;
   }
