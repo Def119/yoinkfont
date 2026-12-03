@@ -112,15 +112,18 @@ function showRun(job) {
   page = job.result;
   const extraction = page.extraction;
   el("source").src = asset("original");
-  el("source").alt = page.deskew_angle_deg ? "Uploaded page with tilt corrected" : "Uploaded page, oriented and scaled";
+  el("source").alt = page.perspective_corrected || page.deskew_angle_deg
+    ? "Uploaded page with geometry corrected" : "Uploaded page, oriented and scaled";
   el("mask").src = asset("mask");
   el("mask").hidden = el("matches").hidden = el("timings").hidden = false;
   el("mask-empty").hidden = true;
   el("view").value = "original";
   el("view").disabled = false;
-  const correction = page.deskew_angle_deg ? " · Deskew " + page.deskew_angle_deg + "°" : "";
-  el("dimensions").textContent = page.width + " × " + page.height + " px" + correction;
-  const labels = {"orientation": "Decode", "lighting": "Normalize", "ink_mask": "Mask",
+  const geometry = [page.width + " × " + page.height + " px"];
+  if (page.perspective_corrected) geometry.push("Perspective corrected");
+  if (page.deskew_angle_deg) geometry.push("Deskew " + page.deskew_angle_deg + "°");
+  el("dimensions").textContent = geometry.join(" · ");
+  const labels = {"orientation": "Decode", "perspective": "Perspective", "lighting": "Normalize", "ink_mask": "Mask",
     "deskew": "Deskew", "extract": "Match", "queue": "Queue"};
   const timings = {...page.timings_ms, extract: extraction.elapsed_ms, queue: (job.started - job.queued) * 1000};
   el("timings").replaceChildren();
@@ -185,7 +188,7 @@ function showRun(job) {
       ? "Found " + extraction.words.length + " regions for " + extraction.expected_words.length + " prompt words. "
       : "The detected ink could not be matched to individual letters. ";
     notice("No letter matches for this page. " + reason +
-      "Upload a clear photo of the full prompt. Leave visibly larger gaps between words than between letters.", true);
+      "Photograph the full prompt from above. For an angled shot, keep all four page corners visible against a darker background.", true);
   }
 }
 

@@ -5,6 +5,8 @@ from time import perf_counter
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
+from .perspective import rectify_page
+
 
 MAX_BYTES = 12 * 1024 * 1024
 MAX_PIXELS = 25_000_000
@@ -67,6 +69,8 @@ def prepare_page(payload: bytes) -> tuple[dict[str, bytes], dict]:
     if min(original.size) < 100:
         raise ImageIssue("Move closer and take a larger photo of the full paragraph.")
     decoded = perf_counter()
+    original, perspective_corrected = rectify_page(original)
+    rectified = perf_counter()
     gray = ImageOps.grayscale(original)
     radius = max(5, min(gray.size) / 48)
     background = np.asarray(gray.filter(ImageFilter.MaxFilter(15)).filter(
@@ -96,9 +100,11 @@ def prepare_page(payload: bytes) -> tuple[dict[str, bytes], dict]:
             "height": original.height,
             "ink_fraction": round(fraction, 4),
             "deskew_angle_deg": angle,
+            "perspective_corrected": perspective_corrected,
             "timings_ms": {
                 "orientation": round((decoded - started) * 1000, 1),
-                "lighting": round((normalized_at - decoded) * 1000, 1),
+                "perspective": round((rectified - decoded) * 1000, 1),
+                "lighting": round((normalized_at - rectified) * 1000, 1),
                 "ink_mask": round((masked - normalized_at) * 1000, 1),
                 "deskew": round((deskewed - masked) * 1000, 1),
             },

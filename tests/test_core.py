@@ -43,6 +43,52 @@ def test_rotated_photo_with_shadow():
         assert not oriented.getexif()
 
 
+def perspective_fixture(image: Image.Image) -> Image.Image:
+    width, height = image.size
+    photo_size = round(1.2 * width), round(1.25 * height)
+    photo_width, photo_height = photo_size
+    # Centered trapezoid whose width varies from 60% to 85% of the photo.
+    top = .1 * photo_height
+    span = .8 * photo_height
+    top_width, bottom_width = .60 * photo_width, .85 * photo_width
+    slope = (bottom_width - top_width) / span
+    intercept = top_width - slope * top
+    coefficients = (
+        width / intercept, width * slope / (2 * intercept),
+        width * (intercept - photo_width) / (2 * intercept),
+        0, height * bottom_width / (span * intercept), -height * bottom_width * top / (span * intercept),
+        0, slope / intercept,
+    )
+    return image.transform(photo_size, Image.Transform.PERSPECTIVE, coefficients,
+                           Image.Resampling.BICUBIC, fillcolor=(50, 55, 52))
+
+
+def test_visible_trapezoid_is_rectified_before_word_matching():
+    payload, annotations = sample_page()
+    with Image.open(BytesIO(payload)) as page:
+        warped = perspective_fixture(page.convert("RGB"))
+    assets, info = prepare_page(png(warped))
+    assert info["perspective_corrected"] is True
+    assert info["width"] < warped.width
+    assert info["height"] < warped.height
+    for source in assets.values():
+        with Image.open(BytesIO(source)) as image:
+            assert image.size == (info["width"], info["height"])
+    extraction = extract_page(assets["mask"], PARAGRAPH)
+    assert [word["text"] for word in extraction["words"]] == [word["text"] for word in annotations]
+    assert all(slot["selected"] for slot in extraction["glyphs"])
+
+
+def test_clipped_page_does_not_trigger_perspective_crop():
+    payload, _ = sample_page()
+    with Image.open(BytesIO(payload)) as page:
+        warped = perspective_fixture(page.convert("RGB"))
+    clipped = warped.crop((0, round(.17 * warped.height), warped.width, warped.height))
+    _, info = prepare_page(png(clipped))
+    assert info["perspective_corrected"] is False
+    assert (info["width"], info["height"]) == clipped.size
+
+
 @pytest.mark.parametrize("angle", [-2, 2])
 def test_small_in_plane_rotation_preserves_generated_word_matches(angle):
     payload, annotations = sample_page()
@@ -69,6 +115,7 @@ def test_sample_alignment_and_font_formats(footers):
     payload, annotations = sample_page(footers)
     images, info = prepare_page(payload)
     assert info["deskew_angle_deg"] == 0
+    assert info["perspective_corrected"] is False
     extraction = extract_page(images["mask"], expected_text(footers))
     assert extraction["warnings"] == []
     assert [word["text"] for word in extraction["words"]] == [word["text"] for word in annotations]
