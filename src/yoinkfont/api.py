@@ -3,15 +3,21 @@ from time import time
 from typing import Annotated
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .fixture import sample_page
 from .preprocess import MAX_BYTES
 from .prompts import PROMPT_ID, expected_text, manifest
-from .store import PHOTOS, Store
+from .store import PHOTOS, SourceUnavailable, Store, font_asset_name
+
+
+class CandidateSelection(BaseModel):
+    candidate_id: Annotated[str, Field(min_length=1)]
+    revision: Annotated[int, Field(ge=0, strict=True)]
 
 
 def create_app(store: Store | None = None) -> FastAPI:
@@ -77,24 +83,41 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.get("/v1/projects/{project_id}/glyphs")
     def glyphs(project_id: str):
-        row = lookup_project(database, project_id)
-        for item in row["jobs"]:
-            if item["kind"] == "extract" and item["status"] == "succeeded":
-                return database.job(item["id"])["result"]["extraction"]
-        raise HTTPException(409, "The extraction is not ready.")
+        lookup_project(database, project_id)
+        result = database.glyphs(project_id)
+        if result is None:
+            raise HTTPException(409, "The extraction is not ready.")
+        return result
+
+    @app.patch("/v1/projects/{project_id}/glyphs/{codepoint}")
+    def select_glyph(project_id: str, codepoint: int, selection: CandidateSelection):
+        if not 0 <= codepoint <= 0x10FFFF:
+            raise HTTPException(422, "Use the letter's Unicode code point.")
+        try:
+            return database.select_candidate(project_id, chr(codepoint), selection.candidate_id,
+                                             selection.revision)
+        except KeyError as exc:
+            raise HTTPException(422, exc.args[0]) from exc
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except SourceUnavailable as exc:
+            raise HTTPException(410, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/v1/projects/{project_id}/compile", status_code=202)
-    def compile_project(project_id: str):
+    def compile_project(project_id: str, revision: Annotated[int | None, Query(ge=0)] = None):
         lookup_project(database, project_id)
         try:
-            job_id = database.queue_compile(project_id)
+            job_id = database.queue_compile(project_id, revision)
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"project_id": project_id, "job_id": job_id, "status_url": f"/v1/jobs/{job_id}"}
 
     @app.get("/v1/projects/{project_id}/assets/{asset_name}")
-    def asset(project_id: str, asset_name: str):
+    def asset(project_id: str, asset_name: str, revision: Annotated[int | None, Query(ge=0)] = None):
         row = lookup_project(database, project_id)
+        storage_name = asset_name
         if asset_name in PHOTOS[1:]:
             if row["deleted_source"] or row["expires"] <= time():
                 raise HTTPException(410, "The photo and its processed images have expired.")
@@ -102,9 +125,10 @@ def create_app(store: Store | None = None) -> FastAPI:
         elif asset_name in ("ttf", "woff2", "reference"):
             extension = "woff2" if asset_name == "reference" else asset_name
             mime = f"font/{extension}"
+            storage_name = font_asset_name(asset_name, row["revision"] if revision is None else revision)
         else:
             raise HTTPException(404, "Asset not found.")
-        payload = database.asset(project_id, asset_name)
+        payload = database.asset(project_id, storage_name)
         if payload is None:
             raise HTTPException(404, "Asset not found.")
         headers = {"X-Content-Type-Options": "nosniff"}

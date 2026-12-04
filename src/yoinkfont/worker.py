@@ -27,10 +27,12 @@ def run_next(store: Store) -> bool:
             mask = store.asset(job["project"], "mask")
             if mask is None:
                 raise ValueError("The ink mask is no longer available.")
-            extraction_job = next(item for item in project["jobs"] if item["kind"] == "extract")
-            extraction = store.job(extraction_job["id"])["result"]["extraction"]
+            extraction = store.glyphs(job["project"])
+            if extraction is None or extraction["revision"] != job["revision"]:
+                raise ValueError("Compilation was superseded by a newer edit.")
             family = f"Yoinkfont {job['project'][:12]}"
             assets, result = compile_font(mask, extraction, family)
+            result["revision"] = job["revision"]
             if project["sample"]:
                 _, annotations = sample_page(project["footers"])
                 reference, report = compile_font(mask, reference_extraction(annotations),

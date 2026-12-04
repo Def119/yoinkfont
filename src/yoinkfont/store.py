@@ -11,6 +11,14 @@ SOURCE_TTL = 24 * 60 * 60
 PHOTOS = ("upload", "original", "normalized", "mask")
 
 
+class SourceUnavailable(ValueError):
+    pass
+
+
+def font_asset_name(name: str, revision: int) -> str:
+    return f"{name}:{revision}" if revision else name
+
+
 class Store:
     """The local single-worker project store."""
 
@@ -22,20 +30,33 @@ class Store:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY, footers TEXT NOT NULL, sample INTEGER NOT NULL,
-                    expires REAL NOT NULL, deleted_source INTEGER NOT NULL DEFAULT 0
+                    expires REAL NOT NULL, deleted_source INTEGER NOT NULL DEFAULT 0,
+                    revision INTEGER NOT NULL DEFAULT 0, selections TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
                     kind TEXT NOT NULL, status TEXT NOT NULL, queued REAL NOT NULL,
-                    started REAL, finished REAL, result TEXT, error TEXT
+                    started REAL, finished REAL, result TEXT, error TEXT,
+                    revision INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, queued);
-                CREATE UNIQUE INDEX IF NOT EXISTS jobs_project_kind ON jobs(project, kind);
                 CREATE TABLE IF NOT EXISTS assets (
                     project TEXT REFERENCES projects ON DELETE CASCADE, name TEXT, data BLOB,
                     PRIMARY KEY (project, name)
                 );
             """)
+            db.execute("BEGIN IMMEDIATE")
+            for table, column, definition in (
+                ("projects", "revision", "INTEGER NOT NULL DEFAULT 0"),
+                ("projects", "selections", "TEXT NOT NULL DEFAULT '{}'"),
+                ("jobs", "revision", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                if column not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_project_kind_revision "
+                       "ON jobs(project, kind, revision)")
+            db.execute("DROP INDEX IF EXISTS jobs_project_kind")
 
     @classmethod
     def local(cls):
@@ -56,7 +77,7 @@ class Store:
         project_id, job_id = uuid4().hex, uuid4().hex
         now = time()
         with self.connect() as db:
-            db.execute("INSERT INTO projects VALUES (?, ?, ?, ?, 0)",
+            db.execute("INSERT INTO projects (id, footers, sample, expires) VALUES (?, ?, ?, ?)",
                        (project_id, json.dumps(footers), sample, now + SOURCE_TTL))
             db.execute("INSERT INTO assets VALUES (?, 'upload', ?)", (project_id, payload))
             db.execute("INSERT INTO jobs (id, project, kind, status, queued) VALUES "
@@ -68,9 +89,12 @@ class Store:
             row = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
             if row is None:
                 return None
-            jobs = db.execute("SELECT id, kind, status FROM jobs WHERE project=? ORDER BY queued",
-                              (project_id,)).fetchall()
-        return {**dict(row), "footers": json.loads(row["footers"]), "jobs": [dict(j) for j in jobs]}
+            jobs = db.execute("SELECT id, kind, status, revision FROM jobs WHERE project=? "
+                              "AND (kind='extract' OR revision=?) ORDER BY queued",
+                              (project_id, row["revision"])).fetchall()
+        state = dict(row)
+        del state["selections"]
+        return {**state, "footers": json.loads(row["footers"]), "jobs": [dict(j) for j in jobs]}
 
     def job(self, job_id: str):
         with self.connect() as db:
@@ -84,22 +108,71 @@ class Store:
             row = db.execute("SELECT data FROM assets WHERE project=? AND name=?", (project, name)).fetchone()
         return row["data"] if row else None
 
-    def queue_compile(self, project: str) -> str:
+    def glyphs(self, project: str) -> dict | None:
+        with self.connect() as db:
+            row = db.execute("""
+                SELECT projects.revision, projects.selections, jobs.result
+                FROM projects JOIN jobs ON jobs.project = projects.id
+                WHERE projects.id=? AND jobs.kind='extract' AND jobs.status='succeeded'
+            """, (project,)).fetchone()
+        if row is None:
+            return None
+        return apply_selections(json.loads(row["result"])["extraction"],
+                                json.loads(row["selections"]), row["revision"])
+
+    def select_candidate(self, project: str, character: str, candidate: str, revision: int) -> dict:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            existing = db.execute("SELECT id FROM jobs WHERE project=? AND kind='compile'",
-                                  (project,)).fetchone()
+            state = db.execute("SELECT * FROM projects WHERE id=?", (project,)).fetchone()
+            if state is None:
+                raise LookupError("Project not found.")
+            if state["deleted_source"] or state["expires"] <= time():
+                raise SourceUnavailable("The source photo has expired or was removed.")
+            if revision != state["revision"]:
+                raise ValueError("This project has a newer edit. Reload before saving.")
+            row = db.execute("SELECT result FROM jobs WHERE project=? AND kind='extract' "
+                             "AND status='succeeded'", (project,)).fetchone()
+            if row is None:
+                raise ValueError("The extraction is not ready.")
+            extraction = json.loads(row["result"])["extraction"]
+            slot = next((item for item in extraction["glyphs"] if item["character"] == character), None)
+            if slot is None or not any(item["id"] == candidate for item in slot["candidates"]):
+                raise KeyError("Choose a candidate from this letter slot.")
+            selections = json.loads(state["selections"])
+            if candidate != selections.get(character, slot["selected"]):
+                if candidate == slot["selected"]:
+                    selections.pop(character, None)
+                else:
+                    selections[character] = candidate
+                revision += 1
+                db.execute("UPDATE projects SET revision=?, selections=? WHERE id=?",
+                           (revision, json.dumps(selections), project))
+                db.execute("UPDATE jobs SET status='failed', finished=?, error=? WHERE project=? "
+                           "AND kind='compile' AND revision<? AND status IN ('queued','running')",
+                           (time(), "Compilation was superseded by a newer edit.", project, revision))
+            return apply_selections(extraction, selections, revision)
+
+    def queue_compile(self, project: str, revision: int | None = None) -> str:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            state = db.execute("SELECT revision, expires, deleted_source FROM projects WHERE id=?",
+                               (project,)).fetchone()
+            if state is None:
+                raise ValueError("Project not found.")
+            current = state["revision"]
+            if revision is not None and revision != current:
+                raise ValueError("This project has a newer edit. Reload before compiling.")
+            existing = db.execute("SELECT id FROM jobs WHERE project=? AND kind='compile' AND revision=?",
+                                  (project, current)).fetchone()
             if existing:
                 return existing["id"]
             ready = db.execute("SELECT 1 FROM jobs WHERE project=? AND kind='extract' "
                                "AND status='succeeded'", (project,)).fetchone()
-            source = db.execute("SELECT 1 FROM projects WHERE id=? AND expires>? "
-                                "AND deleted_source=0", (project, time())).fetchone()
-            if not ready or not source:
+            if not ready or state["deleted_source"] or state["expires"] <= time():
                 raise ValueError("A successful extraction and its ink mask are required to compile.")
             job_id = uuid4().hex
-            db.execute("INSERT INTO jobs (id, project, kind, status, queued) VALUES "
-                       "(?, ?, 'compile', 'queued', ?)", (job_id, project, time()))
+            db.execute("INSERT INTO jobs (id, project, kind, status, queued, revision) VALUES "
+                       "(?, ?, 'compile', 'queued', ?, ?)", (job_id, project, time(), current))
             return job_id
 
     def recover(self):
@@ -111,20 +184,24 @@ class Store:
             row = db.execute("""
                 UPDATE jobs SET status='running', started=?
                 WHERE id=(SELECT id FROM jobs WHERE status='queued' ORDER BY queued LIMIT 1)
-                RETURNING id, project, kind
+                RETURNING id, project, kind, revision
             """, (time(),)).fetchone()
         return row
 
     def finish(self, job, assets: dict, result: dict | None = None, error: str | None = None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            project = db.execute("SELECT expires, deleted_source FROM projects WHERE id=?",
+            project = db.execute("SELECT expires, deleted_source, revision FROM projects WHERE id=?",
                                  (job["project"],)).fetchone()
             if project is None:
+                return
+            if job["kind"] == "compile" and job["revision"] != project["revision"]:
                 return
             if project["deleted_source"] or project["expires"] <= time():
                 error, result, assets = "The source photo has expired or was removed.", None, {}
             if not error:
+                if job["kind"] == "compile":
+                    assets = {font_asset_name(name, job["revision"]): data for name, data in assets.items()}
                 db.executemany("INSERT OR REPLACE INTO assets VALUES (?, ?, ?)",
                                [(job["project"], name, data) for name, data in assets.items()])
             if job["kind"] == "extract":
@@ -146,3 +223,13 @@ class Store:
                            (project, *PHOTOS))
             else:
                 db.execute("DELETE FROM projects WHERE id=?", (project,))
+
+
+def apply_selections(extraction: dict, selections: dict, revision: int) -> dict:
+    for slot in extraction["glyphs"]:
+        slot["automatic_selected"] = slot["selected"]
+        if slot["character"] in selections:
+            slot["selected"] = selections[slot["character"]]
+            slot["alternates"] = [item for item in slot.get("alternates", []) if item != slot["selected"]]
+    extraction["revision"] = revision
+    return extraction

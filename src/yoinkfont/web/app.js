@@ -7,6 +7,10 @@ let faces = [];
 let sourceAvailable = false;
 let sourceExpiryTimer;
 let cropPreview;
+let revision = 0;
+let inspectedCrop;
+let savingCrop = false;
+let compiling = false;
 
 function notice(message, error = false) {
   el("status").textContent = message;
@@ -37,14 +41,23 @@ async function poll(path, label) {
   throw new Error("The selected run changed.");
 }
 
+function clearFont(message = "") {
+  report = null;
+  faces.forEach((face) => document.fonts.delete(face));
+  faces = [];
+  el("downloads").replaceChildren();
+  el("downloads").hidden = el("font-panes").hidden = true;
+  el("font-status").textContent = message;
+}
+
 function reset() {
-  page = report = null;
+  page = null;
+  revision = 0;
   sourceAvailable = false;
   clearTimeout(sourceExpiryTimer);
   el("source-retention").hidden = true;
-  faces.forEach((face) => document.fonts.delete(face));
-  faces = [];
-  for (const id of ["matches", "mask", "timings", "downloads", "font-panes"]) el(id).hidden = true;
+  clearFont();
+  for (const id of ["matches", "mask", "timings"]) el(id).hidden = true;
   hideSelection();
   el("source").hidden = false;
   el("source-empty").hidden = true;
@@ -53,7 +66,6 @@ function reset() {
   el("mask").removeAttribute("src");
   el("source").src = "/v1/sample";
   el("source").alt = "Generated print sample";
-  el("font-status").textContent = "";
   el("dimensions").textContent = "";
   el("compile").disabled = el("view").disabled = true;
 }
@@ -115,6 +127,8 @@ function hideSelection() {
     button.setAttribute("aria-pressed", "false");
   }
   cropPreview = null;
+  inspectedCrop = null;
+  el("crop-actions").hidden = true;
   el("crop").hidden = true;
   el("candidates").replaceChildren();
 }
@@ -188,6 +202,7 @@ function inspectGlyph(slot, candidate, button) {
   let description = slot.character + " in “" + word.text + "”";
   if (candidate.id === slot.selected) {
     description += " · selected for export";
+    if (candidate.review_reason) description += " · " + candidate.review_reason;
   } else if (slot.alternates?.includes(candidate.id)) {
     description += " · distinct alternate";
   } else if (candidate.duplicate_of) {
@@ -198,6 +213,9 @@ function inspectGlyph(slot, candidate, button) {
     description += " · " + candidate.review_reason;
   }
   showBox(candidate.box, description, button, {baseline: candidate.baseline, magnify: true});
+  inspectedCrop = {character: slot.character, id: candidate.id};
+  el("crop-actions").hidden = candidate.id === slot.selected;
+  el("use-crop").disabled = savingCrop || compiling;
 }
 
 function showSourceView() {
@@ -217,17 +235,19 @@ function token(parent, label, warning, action) {
   button.setAttribute("aria-pressed", "false");
   button.addEventListener("click", () => action(button));
   parent.append(button);
+  return button;
 }
 
-function showLetterSlots({glyphs, words}, ready) {
+function showLetterSlots({glyphs, words}, ready, focusCharacter) {
   const review = el("review-slots");
   const other = el("other-slots");
   review.replaceChildren();
   other.replaceChildren();
+  let focusButton;
 
   function addSlot(parent, slot, status) {
     const label = slot.character + (status ? " · " + status : "");
-    token(parent, label, !slot.selected || Boolean(status), (button) => {
+    const slotButton = token(parent, label, !slot.selected || Boolean(status), (button) => {
       hideSelection();
       if (!slot.selected) {
         button.setAttribute("aria-pressed", "true");
@@ -238,13 +258,17 @@ function showLetterSlots({glyphs, words}, ready) {
       if (slot.candidates.length > 1) {
         for (const candidate of slot.candidates) {
           const word = words[candidate.word_id];
-          const detail = candidate.review_reason ? " · flagged"
+          let detail = candidate.review_reason ? " · flagged"
             : slot.alternates?.includes(candidate.id) ? " · alternate" : "";
+          if (candidate.id === slot.automatic_selected && slot.selected !== candidate.id) {
+            detail += " · automatic crop";
+          }
           token(el("candidates"), word.text + " · " + (word.id + 1) + detail,
             Boolean(candidate.review_reason), (choice) => inspectGlyph(slot, candidate, choice));
         }
       }
     });
+    if (slot.character === focusCharacter) focusButton = slotButton;
   }
 
   if (ready) {
@@ -261,6 +285,10 @@ function showLetterSlots({glyphs, words}, ready) {
   el("letter-review").hidden = !review.childElementCount;
   el("letter-list").hidden = !other.childElementCount;
   el("letter-list-title").textContent = review.childElementCount ? "Other letters" : "Letters";
+  if (focusButton) {
+    focusButton.focus({preventScroll: true});
+    focusButton.click();
+  }
 }
 
 function showRun(job) {
@@ -319,6 +347,11 @@ function showRun(job) {
       });
   }
   showLetterSlots(extraction, ready);
+  if (extraction.warnings.length) {
+    const heading = document.createElement("h3");
+    heading.textContent = "Automatic extraction notes";
+    el("warnings").append(heading);
+  }
   for (const warning of extraction.warnings) {
     const paragraph = document.createElement("p");
     paragraph.textContent = warning;
@@ -347,22 +380,30 @@ function renderText() {
   if (report) {
     const gaps = [...new Set([...el("text").value].filter(
       (char) => !/\s/.test(char) && report.characters[char] !== "extracted"))];
-    el("font-status").textContent = "Compiled in " + report.elapsed_ms + " ms · WOFF2 " +
+    el("font-status").textContent = "Revision " + revision + " · compiled in " + report.elapsed_ms + " ms · WOFF2 " +
       report.sizes.woff2 + " bytes" + (gaps.length ? " · Uses fallback for " + gaps.join(" ") : "");
   }
 }
 
 async function showFont(job) {
-  report = job.result;
-  const extracted = new FontFace("Yoinkfont-" + project, "url(" + asset("woff2") + ")");
-  await extracted.load();
+  if (job.project !== project || job.revision !== revision) return;
+  const activeProject = project;
+  const compiledRevision = job.revision;
+  const result = job.result;
+  const versioned = (name) => asset(name) + "?revision=" + compiledRevision;
+  const extracted = new FontFace("Yoinkfont-" + project + "-" + compiledRevision,
+    "url(" + versioned("woff2") + ")");
+  const reference = result.reference ? new FontFace("Reference-" + project + "-" + compiledRevision,
+    "url(" + versioned("reference") + ")") : null;
+  await Promise.all(reference ? [extracted.load(), reference.load()] : [extracted.load()]);
+  if (project !== activeProject || revision !== compiledRevision) return;
+  clearFont();
+  report = result;
   document.fonts.add(extracted);
   faces.push(extracted);
   el("render").style.fontFamily = '"' + extracted.family + '", sans-serif';
   el("reference-panel").hidden = true;
-  if (report.reference) {
-    const reference = new FontFace("Reference-" + project, "url(" + asset("reference") + ")");
-    await reference.load();
+  if (reference) {
     document.fonts.add(reference);
     faces.push(reference);
     el("reference").style.fontFamily = '"' + reference.family + '", sans-serif';
@@ -371,7 +412,7 @@ async function showFont(job) {
   el("font-panes").hidden = el("downloads").hidden = false;
   el("downloads").replaceChildren();
   const css = '@font-face {\n  font-family: "' + report.family + '";\n  src: url("yoinkfont.woff2") format("woff2");\n}\n';
-  const files = {"ttf": asset("ttf"), "woff2": asset("woff2"),
+  const files = {"ttf": versioned("ttf"), "woff2": versioned("woff2"),
     "json": "data:application/json," + encodeURIComponent(JSON.stringify(report, null, 2)),
     "css": "data:text/css," + encodeURIComponent(css)};
   for (const [ext, url] of Object.entries(files)) {
@@ -387,6 +428,7 @@ async function showFont(job) {
 
 async function readProject() {
   const state = await request("/v1/projects/" + project);
+  revision = state.revision;
   for (const input of el("footers").querySelectorAll("input")) {
     input.checked = state.footers.includes(input.value);
   }
@@ -395,10 +437,49 @@ async function readProject() {
   if (sourceAvailable) {
     const extraction = state.jobs.find((job) => job.kind === "extract");
     const job = await poll("/v1/jobs/" + extraction.id, "Extraction");
-    if (sourceAvailable) showRun(job);
+    if (sourceAvailable) {
+      const reviewed = await request("/v1/projects/" + project + "/glyphs");
+      revision = reviewed.revision;
+      if (sourceAvailable) showRun({...job, result: {...job.result, extraction: reviewed}});
+    }
   }
   const compiled = state.jobs.find((job) => job.kind === "compile");
-  if (compiled) await poll("/v1/jobs/" + compiled.id, "Compilation").then(showFont);
+  if (compiled && compiled.revision === revision) {
+    await poll("/v1/jobs/" + compiled.id, "Compilation").then(showFont);
+  }
+}
+
+async function saveCrop() {
+  if (!inspectedCrop || !sourceAvailable || savingCrop || compiling) return;
+  const {character, id} = inspectedCrop;
+  const compileWasDisabled = el("compile").disabled;
+  savingCrop = true;
+  el("use-crop").disabled = el("compile").disabled = true;
+  el("sample").disabled = el("submit").disabled = el("remove").disabled = true;
+  let changed = false;
+  try {
+    const path = "/v1/projects/" + project + "/glyphs/" + character.codePointAt(0);
+    const reviewed = await request(path, {
+      method: "PATCH",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({candidate_id: id, revision}),
+    });
+    changed = reviewed.revision !== revision;
+    revision = reviewed.revision;
+    if (changed) clearFont();
+    if (sourceAvailable) {
+      page.extraction = reviewed;
+      showLetterSlots(reviewed, reviewed.glyphs.some((slot) => slot.selected), character);
+      notice("Saved “" + character + "” for revision " + revision + ". Compile font to update the preview.");
+    }
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    savingCrop = false;
+    el("use-crop").disabled = false;
+    el("compile").disabled = !sourceAvailable || (!changed && compileWasDisabled);
+    el("sample").disabled = el("submit").disabled = el("remove").disabled = false;
+  }
 }
 
 async function start(useSample) {
@@ -436,12 +517,16 @@ el("upload").addEventListener("submit", (event) => { event.preventDefault(); sta
 el("sample").addEventListener("click", () => start(true));
 el("view").addEventListener("change", showSourceView);
 el("mask").addEventListener("load", drawCrop);
+el("use-crop").addEventListener("click", saveCrop);
 el("text").addEventListener("input", renderText);
 el("size").addEventListener("change", renderText);
 el("compile").addEventListener("click", async () => {
-  el("compile").disabled = el("sample").disabled = el("submit").disabled = el("remove").disabled = true;
+  if (compiling || savingCrop) return;
+  compiling = true;
+  el("use-crop").disabled = el("compile").disabled = el("sample").disabled =
+    el("submit").disabled = el("remove").disabled = true;
   try {
-    const job = await request("/v1/projects/" + project + "/compile", {method: "POST"});
+    const job = await request("/v1/projects/" + project + "/compile?revision=" + revision, {method: "POST"});
     await poll(job.status_url, "Compilation").then(showFont);
     if (sourceAvailable) notice("Font compiled. Type a new sentence or download the files.");
   } catch (error) {
@@ -449,6 +534,8 @@ el("compile").addEventListener("click", async () => {
     notice(error.message, true);
     el("compile").disabled = !sourceAvailable;
   } finally {
+    compiling = false;
+    el("use-crop").disabled = false;
     el("sample").disabled = el("submit").disabled = el("remove").disabled = false;
   }
 });

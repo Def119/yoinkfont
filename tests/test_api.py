@@ -1,8 +1,12 @@
+from io import BytesIO
+
 from fastapi.testclient import TestClient
+from fontTools.ttLib import TTFont
 
 from yoinkfont.api import create_app
 from yoinkfont.store import Store
 from yoinkfont.worker import run_next
+from test_core import damaged_x_fixture
 
 
 def test_sample_uses_normal_upload_job_and_exports_both_formats(tmp_path):
@@ -54,3 +58,84 @@ def test_bad_upload_and_expiry(tmp_path):
         assert run_next(store)
         assert "expired" in client.get(expired["status_url"]).json()["error"]
         assert store.asset(expired["project_id"], "upload") is None
+
+
+def test_save_candidate_preserves_automatic_result_and_exports_reviewed_revision(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        image, _ = damaged_x_fixture()
+        upload = client.post("/v1/projects", files={"image": ("damaged-x.png", image, "image/png")}).json()
+        assert run_next(store)
+        base = "/v1/projects/" + upload["project_id"]
+        glyph_url = base + "/glyphs"
+        edit_url = glyph_url + "/120"
+        original = client.get(glyph_url).json()
+        x = next(slot for slot in original["glyphs"] if slot["character"] == "x")
+        automatic, broken = x["candidates"]
+
+        first = client.post(base + "/compile?revision=0").json()
+        assert run_next(store)
+        original_font = client.get(base + "/assets/ttf?revision=0").content
+        wrong_slot = client.patch(glyph_url + "/101", json={"candidate_id": broken["id"], "revision": 0})
+        assert wrong_slot.status_code == 422
+
+        changed = client.patch(edit_url, json={"candidate_id": broken["id"], "revision": 0})
+        assert changed.status_code == 200
+        reviewed = changed.json()
+        assert reviewed["revision"] == 1
+        assert Store(tmp_path).glyphs(upload["project_id"]) == client.get(glyph_url).json() == reviewed
+        new_x = next(slot for slot in reviewed["glyphs"] if slot["character"] == "x")
+        assert new_x["automatic_selected"] == automatic["id"]
+        assert new_x["selected"] == broken["id"]
+        automatic_job = client.get(upload["status_url"]).json()["result"]["extraction"]
+        assert next(slot for slot in automatic_job["glyphs"] if slot["character"] == "x")["selected"] == automatic["id"]
+        assert client.patch(edit_url, json={"candidate_id": automatic["id"], "revision": 0}).status_code == 409
+        assert client.post(base + "/compile?revision=0").status_code == 409
+        assert client.get(base + "/assets/ttf").status_code == 404
+        assert client.get(base + "/assets/ttf?revision=0").content == original_font
+
+        second = client.post(base + "/compile?revision=1").json()
+        assert second["job_id"] != first["job_id"]
+        assert client.post(base + "/compile?revision=1").json() == second
+        assert run_next(store)
+        assert client.get(second["status_url"]).json()["result"]["revision"] == 1
+        for extension in ("ttf", "woff2"):
+            content = client.get(base + f"/assets/{extension}?revision=1").content
+            with TTFont(BytesIO(content)) as font:
+                assert font["glyf"][font.getBestCmap()[ord("x")]].numberOfContours > 1
+        with TTFont(BytesIO(original_font)) as font:
+            assert font["glyf"][font.getBestCmap()[ord("x")]].numberOfContours == 1
+
+        assert client.patch(edit_url, json={"candidate_id": broken["id"], "revision": 1}).json() == reviewed
+        assert client.post(base + "/compile").json() == second
+        restored = client.patch(edit_url, json={"candidate_id": automatic["id"], "revision": 1}).json()
+        assert restored["revision"] == 2
+        assert next(slot for slot in restored["glyphs"] if slot["character"] == "x")["selected"] == automatic["id"]
+        assert client.delete(base + "/source-image").status_code == 204
+        assert client.patch(edit_url, json={"candidate_id": broken["id"], "revision": 2}).status_code == 410
+        assert client.get(base + "/assets/ttf?revision=1").status_code == 200
+
+
+def test_late_compile_cannot_publish_after_candidate_edit(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        fixture = client.get("/v1/sample")
+        upload = client.post("/v1/projects", files={"image": ("page.png", fixture.content, "image/png")}).json()
+        assert run_next(store)
+        base = "/v1/projects/" + upload["project_id"]
+        stale = client.post(base + "/compile").json()
+        claimed = store.claim()
+        assert claimed["id"] == stale["job_id"]
+
+        x = next(slot for slot in client.get(base + "/glyphs").json()["glyphs"] if slot["character"] == "x")
+        assert client.patch(base + "/glyphs/120", json={
+            "revision": 0, "candidate_id": x["candidates"][1]["id"],
+        }).status_code == 200
+        assert client.get(stale["status_url"]).json()["status"] == "failed"
+        latest = client.post(base + "/compile").json()
+        assert run_next(store)
+        font = client.get(base + "/assets/woff2").content
+        store.finish(claimed, {"woff2": b"stale"}, {"revision": 0})
+        assert client.get(base + "/assets/woff2?revision=0").status_code == 404
+        assert client.get(base + "/assets/woff2").content == font
+        assert client.get(latest["status_url"]).json()["revision"] == 1
