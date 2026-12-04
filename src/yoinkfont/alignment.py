@@ -15,6 +15,21 @@ class WordMatch(NamedTuple):
     certain: bool = False
 
 
+def find_extra_region(region_lengths: list[int], expected: list[str]) -> int | None:
+    """Locate one extra region when only one removal fits all word lengths."""
+    if len(region_lengths) != len(expected) + 1:
+        return None
+    expected_lengths = [len(word) for word in expected]
+    extra = None
+    for index in range(len(region_lengths)):
+        if region_lengths[:index] + region_lengths[index + 1:] != expected_lengths:
+            continue
+        if extra is not None:
+            return None
+        extra = index
+    return extra
+
+
 def align_spans(
     lines: list[list[tuple[int, int]]], expected: list[str],
 ) -> tuple[list[WordMatch], list[str]]:

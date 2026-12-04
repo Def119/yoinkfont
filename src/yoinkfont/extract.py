@@ -4,7 +4,7 @@ from time import perf_counter
 import numpy as np
 from PIL import Image
 
-from .alignment import align_spans
+from .alignment import align_spans, find_extra_region
 
 
 def runs(occupied: np.ndarray) -> list[tuple[int, int]]:
@@ -99,9 +99,16 @@ def extract_page(mask_png: bytes, text: str) -> dict:
         for left, right in word_spans:
             detected.append((left, top, right, bottom, baseline, None, None))
     usable_alignment = len(detected) == len(expected)
+    extra_region = None
+    if len(detected) == len(expected) + 1:
+        region_lengths = [
+            len(runs(ink[top:bottom, left:right].any(axis=0)))
+            for left, top, right, bottom, *_ in detected
+        ]
+        extra_region = find_extra_region(region_lengths, expected)
     skipped = []
     used_fallback = False
-    if not usable_alignment:
+    if not usable_alignment and extra_region is None:
         character_spans = [find_character_spans(ink[top:bottom]) for top, bottom, _ in strips]
         matches, skipped = align_spans(character_spans, expected)
         if matches:
@@ -122,6 +129,8 @@ def extract_page(mask_png: bytes, text: str) -> dict:
         words.append(word)
         if usable_alignment:
             token = expected[index]
+        elif extra_region is not None and index != extra_region:
+            token = expected[index if index < extra_region else index - 1]
         if token is None:
             continue
         word["text"] = token
@@ -146,11 +155,13 @@ def extract_page(mask_png: bytes, text: str) -> dict:
     for line_glyphs in glyphs_by_line.values():
         place_glyph_baselines(line_glyphs)
     warnings = []
+    if extra_region is not None:
+        warnings.append(f"Region {extra_region + 1} appears to be an extra word and was left unlabeled.")
     if skipped:
         warnings.append("Likely omitted prompt word: " + ", ".join(skipped) + ".")
     if used_fallback and any(word["status"] == "unmatched" for word in words):
         warnings.append("Some word labels were withheld because more than one alignment fit the ink.")
-    if not usable_alignment and not used_fallback:
+    if not usable_alignment and extra_region is None and not used_fallback:
         warnings.append(
             f"Found {len(detected)} word regions for {len(expected)} expected words. "
             "Check the prompt, framing, and spacing between words."

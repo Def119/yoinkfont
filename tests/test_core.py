@@ -204,10 +204,45 @@ def test_equally_plausible_omission_does_not_label_ambiguous_word():
     assert skipped == []
 
 
-def test_mismatched_prompt_withholds_positional_labels():
+@pytest.mark.parametrize("extra_word", ["Today", "bright", "people."])
+def test_extra_word_does_not_shift_other_glyphs(extra_word):
+    payload, annotations = sample_page()
+    images, _ = prepare_page(payload)
+    prompt = [word["text"] for word in annotations]
+    extra_index = prompt.index(extra_word)
+    del prompt[extra_index]
+    extraction = extract_page(images["mask"], " ".join(prompt))
+
+    assert extraction["warnings"] == [
+        f"Region {extra_index + 1} appears to be an extra word and was left unlabeled."
+    ]
+    for index, (word, annotation) in enumerate(zip(extraction["words"], annotations, strict=True)):
+        assert abs(word["box"][0] - annotation["letters"][0]["box"][0]) < 6
+        if index == extra_index:
+            assert word["text"] is None
+            assert word["status"] == "unmatched"
+        else:
+            assert word["text"] == annotation["text"]
+            assert word["status"] == "proposed"
+
+    candidates = {item["id"]: (slot["character"], item["box"])
+                  for slot in extraction["glyphs"] for item in slot["candidates"]}
+    assert len(candidates) == sum(map(len, prompt))
+    for index, annotation in enumerate(annotations):
+        if index == extra_index:
+            assert not any(candidate.startswith(f"{index}-") for candidate in candidates)
+            continue
+        for offset, letter in enumerate(annotation["letters"]):
+            character, box = candidates[f"{index}-{offset}"]
+            assert character == letter["character"]
+            assert all(abs(actual - expected) < 6
+                       for actual, expected in zip(box, letter["box"], strict=True))
+
+
+def test_ambiguous_extra_word_withholds_positional_labels():
     payload, _ = sample_page()
     images, _ = prepare_page(payload)
-    result = extract_page(images["mask"], PARAGRAPH.replace("bright ", ""))
+    result = extract_page(images["mask"], PARAGRAPH.replace("jazz ", ""))
     assert any("37 word regions" in warning for warning in result["warnings"])
     assert all(word["text"] is None for word in result["words"])
     assert not any(slot["selected"] for slot in result["glyphs"])
