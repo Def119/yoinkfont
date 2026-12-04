@@ -61,23 +61,29 @@ button:hover:not(:disabled), .download:hover { text-decoration: underline; }
 .baseline { position: absolute; border-bottom: 1px dashed var(--accent); pointer-events: none; }
 .cut-guide { position: absolute; border-left: 2px dashed var(--negative); transform: translateX(-50%); pointer-events: none; }
 #crop { max-width: 100%; border: 1px solid var(--border); margin-bottom: 10px; }
-#crop-actions { margin: 0 0 16px; }
+#crop-actions { display: inline-flex; margin: 0 8px 16px 0; }
+#replacement-actions { display: inline-flex; margin: 0 0 16px; }
 #crop-editor { max-width: 420px; margin-bottom: 16px; }
 #metrics-editor { max-width: 820px; margin-bottom: 16px; }
-#crop-fields, #metric-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
-#crop-fields legend, #metric-fields legend { font-weight: 600; margin-bottom: 8px; }
+#replacement-editor { max-width: 440px; margin-bottom: 16px; }
+#crop-fields, #metric-fields, #replacement-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+#crop-fields legend, #metric-fields legend, #replacement-fields legend { font-weight: 600; margin-bottom: 8px; }
 .crop-edges { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .metrics-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px; }
-#glyph-metrics-preview {
+#glyph-metrics-preview, #replacement-outline, #glyph-drawing {
   display: block; width: 100%; height: auto; background: var(--sheet); border: 1px solid var(--border);
 }
+#replacement-outline { max-width: 384px; margin-bottom: 10px; }
+#glyph-drawing { touch-action: none; cursor: crosshair; }
+#replacement-method { max-width: 100%; margin-bottom: 12px; }
+#replacement-image-preview { display: block; max-width: 100%; max-height: 160px; margin-top: 10px; }
 #metrics-readout { margin: 8px 0 0; min-height: 3em; }
 .metric-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .metric-inputs label { display: flex; flex-direction: column; justify-content: space-between; }
 .crop-edges input, .metric-inputs input {
   width: 100%; font: inherit; padding: 6px; border: 1px solid var(--control); border-radius: 6px;
 }
-#crop-error, #metrics-error { margin: 8px 0 0; }
+#crop-error, #metrics-error, #replacement-error { margin: 8px 0 0; }
 #excluded-crops { margin-bottom: 12px; }
 #excluded-candidates { margin-top: 8px; }
 .timings { gap: 12px 24px; padding: 12px 0; font-variant-numeric: tabular-nums; }

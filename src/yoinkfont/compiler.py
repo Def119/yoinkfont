@@ -11,6 +11,7 @@ from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.svgLib import SVGPath
+from fontTools.ttLib.tables._g_l_y_f import Glyph
 from PIL import Image, ImageOps
 import vtracer
 
@@ -61,6 +62,19 @@ def selected_crops(extraction: dict) -> dict:
     return selected
 
 
+def page_candidates(extraction: dict, selected: dict) -> dict:
+    candidates = {}
+    for slot in extraction["glyphs"]:
+        character = slot["character"]
+        candidate = selected.get(character)
+        if candidate and "replacement" in candidate:
+            # Retain the page crop used for scale when this letter was replaced.
+            candidate = slot.get("scale_crop")
+        if candidate:
+            candidates[character] = candidate
+    return candidates
+
+
 def read_crops(mask_png: bytes, candidates: dict) -> dict:
     crops = {}
     with Image.open(BytesIO(mask_png)) as image:
@@ -87,15 +101,24 @@ def measure_glyph(glyph, metrics: dict[str, int], character: str) -> int:
     return adjust_glyph(glyph, metrics, character) if metrics else max(1, glyph.xMax + DEFAULT_SIDEBEARING)
 
 
+def replacement_outline(candidate: dict):
+    glyph = Glyph(bytes.fromhex(candidate["outline"]))
+    glyph.expand(None)
+    return glyph
+
+
 def preview_glyph_metrics(mask_png: bytes, extraction: dict, character: str, candidate: dict,
                           metrics: dict[str, int]) -> dict:
-    candidates = selected_crops(extraction)
-    candidates[character] = candidate
-    crops = read_crops(mask_png, candidates)
-    if character not in crops:
-        raise ValueError("The crop has no traceable ink.")
-    crop, baseline = crops[character]
-    original = trace_glyph(crop, font_scale(crops), baseline)
+    if "replacement" in candidate:
+        original = replacement_outline(candidate)
+    else:
+        selected = selected_crops(extraction)
+        selected[character] = candidate
+        crops = read_crops(mask_png, page_candidates(extraction, selected))
+        if character not in crops:
+            raise ValueError("The crop has no traceable ink.")
+        crop, baseline = crops[character]
+        original = trace_glyph(crop, font_scale(crops), baseline)
     if original.numberOfContours == 0:
         raise ValueError("The crop has no traceable outline.")
 
@@ -124,17 +147,23 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
     selected = selected_crops(extraction)
     if not selected:
         raise ValueError("No usable letters are available to compile.")
-    crops = read_crops(mask_png, selected)
-    scale = font_scale(crops)
+    crops = read_crops(mask_png, page_candidates(extraction, selected))
+    scale = font_scale(crops) if crops else 1
     glyphs = {name: TTGlyphPen(None).glyph() for name in (".notdef", "space")}
     advances = {".notdef": (500, 0), "space": (275, 0)}
     mapping = {32: "space"}
-    for char, (crop, baseline) in crops.items():
-        glyph = trace_glyph(crop, scale, baseline)
+    for char, candidate in selected.items():
+        if "replacement" in candidate:
+            glyph = replacement_outline(candidate)
+        elif char in crops:
+            crop, baseline = crops[char]
+            glyph = trace_glyph(crop, scale, baseline)
+        else:
+            continue
         if glyph.numberOfContours == 0:
             continue
         name = f"uni{ord(char):04X}"
-        advance = measure_glyph(glyph, selected[char].get("metrics", {}), char)
+        advance = measure_glyph(glyph, candidate.get("metrics", {}), char)
         glyphs[name] = glyph
         advances[name] = (advance, glyph.xMin)
         mapping[ord(char)] = name
@@ -162,10 +191,13 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
         buffer = BytesIO()
         builder.save(buffer)
         assets[extension] = buffer.getvalue()
+    character_status = {slot["character"]: "missing" for slot in extraction["glyphs"]}
+    for character in selected:
+        if ord(character) in mapping:
+            character_status[character] = "replaced" if "replacement" in selected[character] else "extracted"
     report = {
         "family": family,
-        "characters": {slot["character"]: "extracted" if ord(slot["character"]) in mapping
-                       else "missing" for slot in extraction["glyphs"]},
+        "characters": character_status,
         "sizes": {ext: len(data) for ext, data in assets.items()},
         "elapsed_ms": round((perf_counter() - started) * 1000, 1),
     }

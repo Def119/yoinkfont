@@ -13,6 +13,7 @@ from .compiler import preview_glyph_metrics
 from .fixture import sample_page
 from .preprocess import MAX_BYTES
 from .prompts import PROMPT_ID, expected_text, manifest
+from .replacement import DRAWING_BYTES, IMAGE_BYTES, drawing_ink, image_ink, replacement_vector
 from .store import PHOTOS, CropBox, InvalidCrop, SourceUnavailable, Store, font_asset_name
 
 
@@ -106,7 +107,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         result = database.glyphs(project_id)
         if result is None:
             raise HTTPException(409, "The extraction is not ready.")
-        return result
+        return public_review(result)
 
     def edit_glyph(project_id: str, codepoint: int, candidate_id: str, revision: int,
                    operation: Literal["select", "exclude", "restore", "recrop", "metrics"],
@@ -114,7 +115,9 @@ def create_app(store: Store | None = None) -> FastAPI:
         if not 0 <= codepoint <= 0x10FFFF:
             raise HTTPException(422, "Use the letter's Unicode code point.")
         try:
-            return database.edit_candidate(project_id, chr(codepoint), candidate_id, revision, operation, box, metrics)
+            return public_review(
+                database.edit_candidate(project_id, chr(codepoint), candidate_id, revision, operation, box, metrics)
+            )
         except KeyError as exc:
             raise HTTPException(422, exc.args[0]) from exc
         except LookupError as exc:
@@ -139,6 +142,49 @@ def create_app(store: Store | None = None) -> FastAPI:
         metrics = adjustment.metrics.model_dump(exclude_defaults=True) if adjustment.metrics is not None else None
         return edit_glyph(project_id, codepoint, adjustment.candidate_id, adjustment.revision,
                           "metrics", metrics=metrics)
+
+    @app.put("/v1/projects/{project_id}/glyphs/{codepoint}/replace")
+    def replace_glyph(project_id: str, codepoint: int, revision: Annotated[int, Form(ge=0)],
+                      image: Annotated[UploadFile | None, File()] = None,
+                      strokes: Annotated[str | None, Form(max_length=DRAWING_BYTES)] = None):
+        project = lookup_project(database, project_id)
+        if project["deleted_source"] or project["expires"] <= time():
+            raise HTTPException(410, "The source photo has expired or was removed.")
+        reviewed = database.glyphs(project_id)
+        if reviewed is None:
+            raise HTTPException(409, "The extraction is not ready.")
+        if revision != reviewed["revision"]:
+            raise HTTPException(409, "This project has a newer edit. Reload before saving.")
+        slot = next((item for item in reviewed["glyphs"] if ord(item["character"]) == codepoint), None)
+        if slot is None:
+            raise HTTPException(422, "Choose a letter slot from this project.")
+        if (image is None) == (strokes is None):
+            raise HTTPException(422, "Send one cropped letter image or one drawing.")
+        mask = database.asset(project_id, "mask")
+        if mask is None:
+            raise HTTPException(410, "The ink mask is no longer available.")
+        try:
+            if image is not None:
+                payload = image.file.read(IMAGE_BYTES + 1)
+                if len(payload) > IMAGE_BYTES:
+                    raise HTTPException(413, "Use a cropped JPEG, PNG, or WebP image under 4 MiB.")
+                source, ink = "image", image_ink(payload)
+            else:
+                source, ink = "drawing", drawing_ink(strokes)
+            vector = replacement_vector(ink, source, mask, reviewed, slot["character"])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        try:
+            return public_review(database.edit_candidate(
+                project_id, slot["character"], f"manual-{codepoint}", revision, "replace",
+                replacement={"replacement": source, "outline": vector},
+            ))
+        except SourceUnavailable as exc:
+            raise HTTPException(410, str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.post("/v1/projects/{project_id}/glyphs/{codepoint}/metrics/preview")
     def preview_metrics(project_id: str, codepoint: int, adjustment: CandidateMetrics):
@@ -216,6 +262,15 @@ def create_app(store: Store | None = None) -> FastAPI:
         database.delete(project_id, source_only=False)
 
     return app
+
+
+def public_review(review: dict) -> dict:
+    for slot in review["glyphs"]:
+        slot.pop("scale_crop", None)
+        for candidate in (*slot["candidates"], *slot.get("excluded_candidates", [])):
+            candidate.pop("outline", None)
+            candidate.pop("scale_candidate", None)
+    return review
 
 
 def parse_footers(value: str) -> list[str]:

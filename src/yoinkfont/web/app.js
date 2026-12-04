@@ -1,4 +1,5 @@
 import {drawMetricsPreview} from "./metrics-preview.js";
+import {createGlyphDrawing} from "./glyph-drawing.js";
 
 const el = (id) => document.getElementById(id);
 let prompt;
@@ -11,15 +12,20 @@ let sourceExpiryTimer;
 let cropPreview;
 let revision = 0;
 let inspectedCrop;
+let inspectedSlot;
+let replacementImageUrl;
+let replacementPreviewRequest;
 let savingCrop = false;
 let compiling = false;
 let metricsPreviewTimer;
 let metricsPreviewRequest;
 const cropEdges = ["crop-left", "crop-top", "crop-right", "crop-bottom"];
+const drawing = createGlyphDrawing(el("glyph-drawing"), refreshReplacementActions);
 
 function disableCropActions(disabled) {
   for (const button of el("crop-actions").querySelectorAll("button")) button.disabled = disabled;
-  el("crop-fields").disabled = el("metric-fields").disabled = disabled;
+  el("replace-glyph").disabled = disabled;
+  el("crop-fields").disabled = el("metric-fields").disabled = el("replacement-fields").disabled = disabled;
 }
 
 function notice(message, error = false) {
@@ -129,18 +135,24 @@ function showSourceRetention(state) {
   }
 }
 
-function hideSelection() {
-  cancelMetricsPreview();
+function hidePageOverlays() {
   for (const name of ["source", "mask"]) {
     el(name + "-box").hidden = el(name + "-baseline").hidden = el(name + "-cut").hidden = true;
   }
+}
+
+function hideSelection() {
+  cancelMetricsPreview();
+  replacementPreviewRequest?.abort();
+  closeReplacementEditor();
+  hidePageOverlays();
   for (const button of el("matches").querySelectorAll("button[aria-pressed=true]")) {
     button.setAttribute("aria-pressed", "false");
   }
   cropPreview = null;
-  inspectedCrop = null;
+  inspectedSlot = inspectedCrop = null;
   el("crop-actions").hidden = el("crop-editor").hidden = el("metrics-editor").hidden = true;
-  el("crop").hidden = true;
+  el("crop").hidden = el("replacement-outline").hidden = el("replacement-actions").hidden = true;
   el("candidates").replaceChildren();
   el("excluded-candidates").replaceChildren();
   el("excluded-crops").hidden = true;
@@ -181,7 +193,8 @@ function drawCrop() {
   const mask = el("mask");
   const canvas = el("crop");
   canvas.hidden = true;
-  if (!cropPreview || !mask.complete || !mask.naturalWidth || !el("metrics-editor").hidden) return;
+  if (!cropPreview || !mask.complete || !mask.naturalWidth ||
+      !el("metrics-editor").hidden || !el("replacement-editor").hidden) return;
   const {box, cut} = cropPreview;
   const [x, y, right, bottom] = box;
   const w = right - x;
@@ -213,10 +226,15 @@ function drawCrop() {
 
 function inspectGlyph(slot, candidate, button) {
   cancelMetricsPreview();
-  const word = page.extraction.words[candidate.word_id];
+  replacementPreviewRequest?.abort();
+  closeReplacementEditor();
+  const words = page.extraction.words;
+  const word = words[candidate.word_id];
   const selected = candidate.id === slot.selected;
   const excluded = slot.excluded_candidates?.some((item) => item.id === candidate.id);
-  let description = slot.character + " in “" + word.text + "”";
+  let description = candidate.replacement
+    ? slot.character + " · " + (candidate.replacement === "image" ? "uploaded replacement" : "drawn replacement")
+    : slot.character + " in “" + word.text + "”";
   if (selected) {
     description += " · selected for export";
     if (candidate.review_reason) description += " · " + candidate.review_reason;
@@ -227,7 +245,7 @@ function inspectGlyph(slot, candidate, button) {
   } else if (candidate.duplicate_of) {
     const similar = [...slot.candidates, ...(slot.excluded_candidates || [])]
       .find((item) => item.id === candidate.duplicate_of);
-    const source = page.extraction.words[similar.word_id];
+    const source = words[similar.word_id];
     description += " · similar shape to the crop in “" + source.text + "”";
   } else if (candidate.review_reason) {
     description += " · " + candidate.review_reason;
@@ -238,13 +256,42 @@ function inspectGlyph(slot, candidate, button) {
     "#candidates [aria-pressed=true], #excluded-candidates [aria-pressed=true]"
   )) active.setAttribute("aria-pressed", "false");
   el("crop-editor").hidden = el("metrics-editor").hidden = true;
-  showBox(candidate.box, description, button, {baseline: candidate.baseline, magnify: true});
+  el("replacement-outline").hidden = true;
+  if (candidate.replacement) {
+    hidePageOverlays();
+    cropPreview = null;
+    el("crop").hidden = true;
+    el("selection").textContent = description;
+    button.setAttribute("aria-pressed", "true");
+    if (!excluded) showReplacementOutline(slot, candidate);
+  } else {
+    showBox(candidate.box, description, button, {baseline: candidate.baseline, magnify: true});
+  }
+  inspectedSlot = slot;
   inspectedCrop = {slot, candidate, button, description};
-  el("crop-actions").hidden = false;
-  el("adjust-crop").hidden = el("adjust-metrics").hidden = Boolean(excluded);
+  el("crop-actions").hidden = el("replacement-actions").hidden = false;
+  el("adjust-crop").hidden = Boolean(excluded || candidate.replacement);
+  el("adjust-metrics").hidden = Boolean(excluded);
   el("use-crop").hidden = el("exclude-crop").hidden = selected || Boolean(excluded);
   el("restore-crop").hidden = !excluded;
+  for (const [id, verb] of [["use-crop", "Use this"], ["exclude-crop", "Exclude"], ["restore-crop", "Restore"]]) {
+    el(id).textContent = verb + (candidate.replacement ? " glyph" : " crop");
+  }
   disableCropActions(savingCrop || compiling);
+}
+
+async function showReplacementOutline(slot, candidate) {
+  const controller = new AbortController();
+  replacementPreviewRequest = controller;
+  try {
+    const preview = await requestMetricsPreview(slot, candidate, candidate.metrics || {}, controller.signal);
+    if (controller.signal.aborted) return;
+    const canvas = el("replacement-outline");
+    drawMetricsPreview(canvas, preview);
+    canvas.hidden = false;
+  } catch (error) {
+    if (!controller.signal.aborted) notice(error.message, true);
+  }
 }
 
 function showSourceView() {
@@ -274,10 +321,18 @@ function showLetterSlots({glyphs, words}, ready, focusCharacter, focusCandidate)
   other.replaceChildren();
   let focusButton;
 
+  function candidateLabel(candidate) {
+    if (candidate.replacement) return candidate.replacement === "image" ? "Uploaded glyph" : "Drawn glyph";
+    const word = words[candidate.word_id];
+    return word.text + " · " + (word.id + 1);
+  }
+
   function addSlot(parent, slot, status) {
     const label = slot.character + (status ? " · " + status : "");
     const slotButton = token(parent, label, !slot.selected || Boolean(status), (button) => {
       hideSelection();
+      inspectedSlot = slot;
+      el("replacement-actions").hidden = false;
       if (!slot.selected) {
         button.setAttribute("aria-pressed", "true");
         el("selection").textContent = "No usable crop for “" + slot.character + "”.";
@@ -286,20 +341,18 @@ function showLetterSlots({glyphs, words}, ready, focusCharacter, focusCandidate)
       inspectGlyph(slot, slot.candidates.find((candidate) => candidate.id === slot.selected), button);
       if (slot.candidates.length > 1) {
         for (const candidate of slot.candidates) {
-          const word = words[candidate.word_id];
           let detail = candidate.review_reason ? " · flagged"
             : slot.alternates?.includes(candidate.id) ? " · alternate" : "";
           if (candidate.id === slot.automatic_selected && slot.selected !== candidate.id) {
             detail += " · automatic crop";
           }
-          const choice = token(el("candidates"), word.text + " · " + (word.id + 1) + detail,
+          const choice = token(el("candidates"), candidateLabel(candidate) + detail,
             Boolean(candidate.review_reason), (choice) => inspectGlyph(slot, candidate, choice));
           if (slot.character === focusCharacter && candidate.id === focusCandidate) choice.click();
         }
       }
       for (const candidate of slot.excluded_candidates || []) {
-        const word = words[candidate.word_id];
-        token(el("excluded-candidates"), word.text + " · " + (word.id + 1), false,
+        token(el("excluded-candidates"), candidateLabel(candidate), false,
           (choice) => inspectGlyph(slot, candidate, choice));
       }
       el("excluded-crops").hidden = !el("excluded-candidates").childElementCount;
@@ -415,7 +468,7 @@ function renderText() {
   }
   if (report) {
     const gaps = [...new Set([...el("text").value].filter(
-      (char) => !/\s/.test(char) && report.characters[char] !== "extracted"))];
+      (char) => !/\s/.test(char) && !["extracted", "replaced"].includes(report.characters[char])))];
     el("font-status").textContent = "Revision " + revision + " · compiled in " + report.elapsed_ms + " ms · WOFF2 " +
       report.sizes.woff2 + " bytes" + (gaps.length ? " · Uses fallback for " + gaps.join(" ") : "");
   }
@@ -515,6 +568,7 @@ function prepareCropEditor() {
     el(id).max = index % 2 === 0 ? page.width : page.height;
   }
   el("crop-actions").hidden = true;
+  el("replacement-actions").hidden = true;
   el("crop-editor").hidden = false;
   el("reset-bounds").hidden = !candidate.automatic_box;
   updateCropPreview();
@@ -526,7 +580,8 @@ function prepareMetricsEditor() {
   const metrics = inspectedCrop.candidate.metrics || {};
   const fields = el("metric-fields").querySelectorAll("input");
   for (const field of fields) field.value = metrics[field.name] ?? field.defaultValue;
-  el("crop-actions").hidden = el("crop").hidden = true;
+  replacementPreviewRequest?.abort();
+  el("crop-actions").hidden = el("crop").hidden = el("replacement-actions").hidden = el("replacement-outline").hidden = true;
   el("metrics-editor").hidden = false;
   el("reset-metrics").hidden = !inspectedCrop.candidate.metrics;
   const canvas = el("glyph-metrics-preview");
@@ -551,6 +606,14 @@ function cancelMetricsPreview() {
   metricsPreviewRequest?.abort();
 }
 
+function requestMetricsPreview(slot, candidate, metrics, signal) {
+  const path = "/v1/projects/" + project + "/glyphs/" + slot.character.codePointAt(0) + "/metrics/preview";
+  return request(path, {
+    method: "POST", headers: {"Content-Type": "application/json"}, signal,
+    body: JSON.stringify({candidate_id: candidate.id, revision, metrics}),
+  });
+}
+
 function scheduleMetricsPreview(delay = 110) {
   if (!inspectedCrop || el("metrics-editor").hidden || savingCrop) return;
   cancelMetricsPreview();
@@ -563,16 +626,12 @@ function scheduleMetricsPreview(delay = 110) {
     return;
   }
   const {slot, candidate} = inspectedCrop;
-  const path = "/v1/projects/" + project + "/glyphs/" + slot.character.codePointAt(0) + "/metrics/preview";
-  const body = JSON.stringify({candidate_id: candidate.id, revision, metrics});
   const controller = new AbortController();
   metricsPreviewRequest = controller;
   readout.textContent = "Updating preview…";
   metricsPreviewTimer = setTimeout(async () => {
     try {
-      const preview = await request(path, {
-        method: "POST", headers: {"Content-Type": "application/json"}, body, signal: controller.signal,
-      });
+      const preview = await requestMetricsPreview(slot, candidate, metrics, controller.signal);
       if (controller.signal.aborted) return;
       drawMetricsPreview(el("glyph-metrics-preview"), preview);
       const {draft, saved} = preview;
@@ -585,6 +644,99 @@ function scheduleMetricsPreview(delay = 110) {
       metricsError(error.message);
     }
   }, delay);
+}
+
+function replacementError(message) {
+  el("replacement-error").textContent = message;
+  el("replacement-error").hidden = !message;
+}
+
+function refreshReplacementActions() {
+  const uploadMode = el("replacement-method").value === "image";
+  el("draw-replacement").hidden = uploadMode;
+  el("upload-replacement").hidden = !uploadMode;
+  el("undo-stroke").disabled = el("clear-drawing").disabled = !drawing.hasInk() || drawing.active();
+  el("save-replacement").disabled = uploadMode ? !el("replacement-image").files.length
+    : !drawing.hasInk() || drawing.active();
+}
+
+function updateReplacementImage() {
+  if (replacementImageUrl) URL.revokeObjectURL(replacementImageUrl);
+  const image = el("replacement-image-preview");
+  const file = el("replacement-image").files[0];
+  replacementImageUrl = file ? URL.createObjectURL(file) : null;
+  if (file) image.src = replacementImageUrl;
+  else image.removeAttribute("src");
+  image.hidden = !file;
+  replacementError("");
+  refreshReplacementActions();
+}
+
+function closeReplacementEditor() {
+  if (el("replacement-editor").hidden) return;
+  el("replacement-editor").hidden = true;
+  el("replacement-image").value = "";
+  updateReplacementImage();
+  drawing.clear();
+}
+
+function openReplacementEditor() {
+  if (!inspectedSlot || savingCrop || compiling) return;
+  replacementPreviewRequest?.abort();
+  for (const id of ["crop-actions", "replacement-actions", "replacement-outline", "crop"]) el(id).hidden = true;
+  el("replacement-title").textContent = "Replace “" + inspectedSlot.character + "”";
+  el("replacement-method").value = "drawing";
+  el("replacement-editor").hidden = false;
+  drawing.clear();
+  replacementError("");
+  el("replacement-method").focus({preventScroll: true});
+}
+
+function applyGlyphEdit(reviewed, character, candidate) {
+  const changed = reviewed.revision !== revision;
+  revision = reviewed.revision;
+  if (changed) clearFont();
+  if (sourceAvailable) {
+    page.extraction = reviewed;
+    const count = reviewed.glyphs.filter((slot) => slot.selected).length;
+    el("coverage").textContent = count + " of " + reviewed.glyphs.length + " character slots have candidates.";
+    showLetterSlots(reviewed, count > 0, character, candidate);
+  }
+  return changed;
+}
+
+async function saveReplacement(event) {
+  event.preventDefault();
+  if (!inspectedSlot || !sourceAvailable || savingCrop || compiling || el("save-replacement").disabled) return;
+  const {character} = inspectedSlot;
+  const previousCompileState = el("compile").disabled;
+  const body = new FormData();
+  body.append("revision", revision);
+  if (el("replacement-method").value === "image") {
+    body.append("image", el("replacement-image").files[0]);
+  } else {
+    body.append("strokes", drawing.serialize());
+  }
+  let saved = false;
+  savingCrop = true;
+  replacementError("");
+  disableCropActions(true);
+  el("compile").disabled = el("sample").disabled = el("submit").disabled = el("remove").disabled = true;
+  try {
+    const reviewed = await request("/v1/projects/" + project + "/glyphs/" + character.codePointAt(0) + "/replace", {
+      method: "PUT", body,
+    });
+    applyGlyphEdit(reviewed, character);
+    saved = true;
+    notice("Saved replacement for “" + character + "” in revision " + revision + ". Compile font to update the specimen.");
+  } catch (error) {
+    replacementError(error.message);
+  } finally {
+    savingCrop = false;
+    disableCropActions(false);
+    el("compile").disabled = !sourceAvailable || (!saved && previousCompileState);
+    el("sample").disabled = el("submit").disabled = el("remove").disabled = false;
+  }
 }
 
 async function editCandidate(method, {box, metrics} = {}) {
@@ -619,15 +771,10 @@ async function editCandidate(method, {box, metrics} = {}) {
       path += "/alternates/" + encodeURIComponent(id) + "?revision=" + revision;
     }
     const reviewed = await request(path, options);
-    changed = reviewed.revision !== revision;
-    revision = reviewed.revision;
-    if (changed) clearFont();
+    changed = applyGlyphEdit(reviewed, character, recrop || adjustMetrics ? id : undefined);
     if (sourceAvailable) {
-      page.extraction = reviewed;
-      showLetterSlots(reviewed, reviewed.glyphs.some((slot) => slot.selected), character,
-        recrop || adjustMetrics ? id : undefined);
       const status = {PATCH: "Saved", DELETE: "Excluded", PUT: "Restored"}[method];
-      const edit = adjustMetrics ? " metrics" : " crop";
+      const edit = adjustMetrics ? " metrics" : candidate.replacement ? " glyph" : " crop";
       notice(status + edit + " for “" + character + "” in revision " + revision + ". Compile font to update the preview.");
     }
   } catch (error) {
@@ -708,6 +855,25 @@ el("reset-metrics").addEventListener("click", () => editCandidate("PATCH", {metr
 el("use-crop").addEventListener("click", () => editCandidate("PATCH"));
 el("exclude-crop").addEventListener("click", () => editCandidate("DELETE"));
 el("restore-crop").addEventListener("click", () => editCandidate("PUT"));
+el("replace-glyph").addEventListener("click", openReplacementEditor);
+el("replacement-editor").addEventListener("submit", saveReplacement);
+el("replacement-method").addEventListener("change", () => {
+  replacementError("");
+  refreshReplacementActions();
+});
+el("replacement-image").addEventListener("change", updateReplacementImage);
+el("undo-stroke").addEventListener("click", drawing.undo);
+el("clear-drawing").addEventListener("click", drawing.clear);
+el("cancel-replacement").addEventListener("click", () => {
+  closeReplacementEditor();
+  if (inspectedCrop) {
+    const {slot, candidate, button} = inspectedCrop;
+    inspectGlyph(slot, candidate, button);
+  } else {
+    el("replacement-actions").hidden = false;
+  }
+  el("replace-glyph").focus({preventScroll: true});
+});
 el("text").addEventListener("input", renderText);
 el("size").addEventListener("change", renderText);
 el("compile").addEventListener("click", async () => {

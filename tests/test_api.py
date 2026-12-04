@@ -430,3 +430,103 @@ def test_adjust_glyph_metrics_preserves_revision_and_exports_geometry(tmp_path):
         assert adjust(2, None).json()["revision"] == 3
         compile_revision(3)
         assert outline("x", "ttf", 3) == before
+
+
+def test_replace_glyph_from_image_and_drawing(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        payload, annotations = sample_page()
+        with Image.open(BytesIO(payload)) as sample:
+            every = next(word for word in annotations if word["text"] == "Every")
+            left, top, right, bottom = every["letters"][0]["box"]
+            ImageDraw.Draw(sample).rectangle((left, top, right - 1, bottom - 1), fill=sample.getpixel((0, 0)))
+            upload = client.post("/v1/projects", files={"image": ("missing-e.png", png(sample), "image/png")})
+        assert upload.status_code == 202
+        assert run_next(store)
+        project_id = upload.json()["project_id"]
+        base = f"/v1/projects/{project_id}"
+        glyphs = base + "/glyphs"
+        original = client.get(glyphs).json()
+
+        def slot(reviewed, character):
+            return next(item for item in reviewed["glyphs"] if item["character"] == character)
+
+        def compile_revision(revision):
+            queued = client.post(base + "/compile", params={"revision": revision})
+            assert queued.status_code == 202
+            assert run_next(store)
+            job = client.get(queued.json()["status_url"]).json()
+            assert job["status"] == "succeeded", job["error"]
+            return job["result"]
+
+        def outline(character, extension, revision):
+            content = client.get(base + f"/assets/{extension}", params={"revision": revision}).content
+            with TTFont(BytesIO(content)) as font:
+                name = font.getBestCmap()[ord(character)]
+                glyph = font["glyf"][name]
+                pen = SVGPathPen(None)
+                glyph.draw(pen, font["glyf"])
+                return pen.getCommands(), font["hmtx"][name]
+
+        assert slot(original, "E")["selected"] is None
+        assert compile_revision(0)["characters"]["E"] == "missing"
+        before = outline("q", "ttf", 0)
+        auto_x = slot(original, "x")["selected"]
+        image = Image.new("RGBA", (120, 120))
+        draw = ImageDraw.Draw(image)
+        draw.line([(22, 24), (99, 96)], width=8, fill="navy")
+        draw.line([(96, 22), (24, 98)], width=8, fill="navy")
+        replacement_image = {"image": ("x.png", png(image), "image/png")}
+        x_url = glyphs + "/120"
+        updated = client.put(x_url + "/replace", data={"revision": 0}, files=replacement_image)
+        assert updated.status_code == 200, updated.text
+        reviewed = updated.json()
+        assert reviewed["revision"] == 1
+        replacement = next(crop for crop in slot(reviewed, "x")["candidates"] if crop.get("replacement"))
+        assert replacement == {"replacement": "image", "id": "manual-120"}
+        assert slot(reviewed, "x")["automatic_selected"] == auto_x
+        assert client.put(x_url + "/replace", data={"revision": 1}, files=replacement_image).json() == reviewed
+        assert client.put(x_url + "/replace", data={"revision": 0}, files=replacement_image).status_code == 409
+        assert client.get(glyphs).json() == reviewed
+        assert client.get(upload.json()["status_url"]).json()["result"]["extraction"]["glyphs"] == [
+            {key: value for key, value in item.items() if key != "automatic_selected"}
+            for item in original["glyphs"]
+        ]
+
+        e_url = glyphs + "/69"
+        invalid = client.put(e_url + "/replace", data={"revision": 1, "strokes": "[[[-1,173]]]"})
+        assert invalid.status_code == 422
+        blank = client.put(e_url + "/replace", data={"revision": 1},
+                           files={"image": ("blank.png", png(Image.new("L", (120, 120), 255)))})
+        assert blank.status_code == 422
+        assert client.get(glyphs).json()["revision"] == 1
+        stale = client.post(base + "/compile", params={"revision": 1}).json()
+        claimed = store.claim()
+        assert claimed["id"] == stale["job_id"]
+        strokes = [[[150, 31], [91, 31], [91, 171], [155, 171]], [[91, 99], [142, 99]]]
+        added = client.put(e_url + "/replace", data={"revision": 1, "strokes": json.dumps(strokes)})
+        assert added.status_code == 200, added.text
+        assert client.get(stale["status_url"]).json()["status"] == "failed"
+        store.finish(claimed, {"woff2": b"stale"})
+        assert client.get(base + "/assets/woff2", params={"revision": 1}).status_code == 404
+        assert slot(added.json(), "E")["selected"] == "manual-69"
+        assert slot(added.json(), "E")["automatic_selected"] is None
+        preview = client.post(x_url + "/metrics/preview",
+                              json={"candidate_id": "manual-120", "revision": 2, "metrics": {}})
+        assert preview.status_code == 200, preview.text
+        report = compile_revision(2)
+        assert report["characters"]["x"] == report["characters"]["E"] == "replaced"
+        for extension in ("ttf", "woff2"):
+            path, (advance, _) = outline("x", extension, 2)
+            assert preview.json()["draft"]["path"] == path
+            assert preview.json()["draft"]["advance"] == advance
+            assert outline("E", extension, 2)[0]
+            assert outline("q", extension, 2) == before
+
+        restored = client.patch(x_url, json={"revision": 2, "candidate_id": auto_x})
+        assert restored.json()["revision"] == 3
+        assert compile_revision(3)["characters"]["x"] == "extracted"
+        assert outline("x", "ttf", 3) == outline("x", "ttf", 0)
+        assert client.delete(base + "/source-image").status_code == 204
+        assert client.get(base + "/assets/ttf", params={"revision": 2}).status_code == 200
+        assert client.put(x_url + "/replace", data={"revision": 3}, files=replacement_image).status_code == 410

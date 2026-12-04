@@ -78,12 +78,17 @@
           <p id="selection" class="help" aria-live="polite"></p>
           <div id="candidates" class="tokens" aria-label="Candidate occurrences"></div>
           <canvas id="crop" role="img" aria-label="Magnified ink crop" hidden></canvas>
+          <canvas id="replacement-outline" width="384" height="240" role="img"
+            aria-label="Saved replacement glyph on its baseline" hidden></canvas>
           <div class="actions" id="crop-actions" hidden>
             <button id="adjust-crop" class="secondary" type="button">Adjust crop</button>
             <button id="adjust-metrics" class="secondary" type="button">Adjust metrics</button>
             <button id="use-crop" type="button">Use this crop</button>
             <button id="exclude-crop" class="secondary" type="button">Exclude crop</button>
             <button id="restore-crop" type="button" hidden>Restore crop</button>
+          </div>
+          <div class="actions" id="replacement-actions" hidden>
+            <button id="replace-glyph" class="secondary" type="button">Replace glyph</button>
           </div>
           <form id="crop-editor" hidden>
             <fieldset id="crop-fields">
@@ -127,6 +132,36 @@
                     <button id="reset-metrics" class="secondary" type="button" hidden>Reset metrics</button>
                   </div>
                 </div>
+              </div>
+            </fieldset>
+          </form>
+          <form id="replacement-editor" hidden>
+            <fieldset id="replacement-fields">
+              <legend id="replacement-title">Replace glyph</legend>
+              <label for="replacement-method">Source</label>
+              <select id="replacement-method">
+                <option value="drawing">Draw a letter</option>
+                <option value="image">Upload a cropped letter</option>
+              </select>
+              <div id="draw-replacement">
+                <p class="help" id="draw-help">Write on the baseline. The upper line marks lowercase height.</p>
+                <canvas id="glyph-drawing" width="384" height="240" aria-label="Letter drawing area"
+                  aria-describedby="draw-help"></canvas>
+                <div class="actions">
+                  <button id="undo-stroke" class="secondary" type="button" disabled>Undo stroke</button>
+                  <button id="clear-drawing" class="secondary" type="button" disabled>Clear drawing</button>
+                </div>
+              </div>
+              <div id="upload-replacement" hidden>
+                <p class="help">Choose a tight crop of one letter in dark ink on a light background.</p>
+                <label for="replacement-image">JPEG, PNG, or WebP up to 4 MiB</label>
+                <input id="replacement-image" type="file" accept="image/jpeg,image/png,image/webp">
+                <img id="replacement-image-preview" alt="Letter image selected for replacement" hidden>
+              </div>
+              <p id="replacement-error" class="error" role="status" hidden></p>
+              <div class="actions">
+                <button id="save-replacement" type="submit" disabled>Save replacement</button>
+                <button id="cancel-replacement" class="secondary" type="button">Cancel</button>
               </div>
             </fieldset>
           </form>
