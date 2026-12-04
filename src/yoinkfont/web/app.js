@@ -137,8 +137,19 @@ function showBox(box, description, selectedButton, baseline) {
 
 function inspectGlyph(slot, candidate, button) {
   const word = page.extraction.words[candidate.word_id];
-  const selected = candidate.id === slot.selected ? " · selected for export" : "";
-  showBox(candidate.box, slot.character + " in “" + word.text + "”" + selected, button, candidate.baseline);
+  let description = slot.character + " in “" + word.text + "”";
+  if (candidate.id === slot.selected) {
+    description += " · selected for export";
+  } else if (slot.alternates?.includes(candidate.id)) {
+    description += " · distinct alternate";
+  } else if (candidate.duplicate_of) {
+    const similar = slot.candidates.find((item) => item.id === candidate.duplicate_of);
+    const source = page.extraction.words[similar.word_id];
+    description += " · similar shape to the crop in “" + source.text + "”";
+  } else if (candidate.review_reason) {
+    description += " · " + candidate.review_reason;
+  }
+  showBox(candidate.box, description, button, candidate.baseline);
   const mask = el("mask");
   if (!mask.complete || !mask.naturalWidth) return;
   const canvas = el("crop");
@@ -222,9 +233,9 @@ function showRun(job) {
       if (slot.candidates.length > 1) {
         for (const candidate of slot.candidates) {
           const word = extraction.words[candidate.word_id];
-          token(el("candidates"), word.text + " · " + (word.id + 1), false, (choice) => {
-            inspectGlyph(slot, candidate, choice);
-          });
+          const alternate = slot.alternates?.includes(candidate.id) ? " · alternate" : "";
+          token(el("candidates"), word.text + " · " + (word.id + 1) + alternate,
+            Boolean(candidate.review_reason), (choice) => inspectGlyph(slot, candidate, choice));
         }
       }
     });

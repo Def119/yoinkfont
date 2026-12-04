@@ -12,7 +12,7 @@ from yoinkfont.extract import extract_page, find_line_spans, merge_runs, place_g
 from yoinkfont.fixture import sample_page
 from yoinkfont.preprocess import ImageIssue, png, prepare_page
 from yoinkfont.prompts import PARAGRAPH, coverage, expected_text
-from yoinkfont.ranking import rank_candidates
+from yoinkfont.ranking import select_glyph_candidates
 from yoinkfont.strokes import group_detached_strokes
 
 
@@ -461,6 +461,7 @@ def test_ranking_selects_intact_x_and_keeps_the_damaged_crop_for_review():
     assert extraction["words"][intact["word_id"]]["text"] == "extra"
     assert extraction["words"][damaged["word_id"]]["text"] == "box"
     assert slot["selected"] == intact["id"]
+    assert slot["alternates"] == []
     assert "separate ink pieces" in damaged["review_reason"]
     assert "review_reason" not in intact
     word_id, offset = map(int, damaged["id"].split("-"))
@@ -499,6 +500,68 @@ def test_ranking_promotes_the_connected_crop_that_supports_the_comparison():
     candidates = [{"id": name, "box": [left, 0, left + 32, 32]}
                   for name, left in (("broken", 0), ("different", 32), ("connected", 64))]
 
-    ranked = rank_candidates(ink, "x", candidates)
+    ranked = select_glyph_candidates(ink, "x", candidates)["candidates"]
     assert [candidate["id"] for candidate in ranked] == ["connected", "different", "broken"]
     assert "review_reason" not in ranked[1]
+
+
+def alternate_x_fixture():
+    payload, annotations = sample_page()
+    extra = next(word for word in annotations if word["text"] == "extra")
+    left, top, right, bottom = extra["letters"][1]["box"]
+    with Image.open(BytesIO(payload)) as page:
+        draw = ImageDraw.Draw(page)
+        draw.rectangle((left, top, right - 1, bottom - 1), fill=page.getpixel((0, 0)))
+        crossing = (left + 6, bottom - 7)
+        draw.line(((left + 1, top + 1), crossing, (right - 2, bottom - 2)),
+                  fill="#182a40", width=3)
+        draw.line(((right - 2, top + 2), crossing, (left + 1, bottom - 2)),
+                  fill="#182a40", width=3)
+        return png(page)
+
+
+@pytest.mark.parametrize("distinct", [False, True])
+def test_x_alternates_preserve_source_crops_and_default_selection(distinct):
+    payload = alternate_x_fixture() if distinct else sample_page()[0]
+    images, _ = prepare_page(payload)
+    extraction = extract_page(images["mask"], PARAGRAPH)
+    slot = next(slot for slot in extraction["glyphs"] if slot["character"] == "x")
+    default, later = slot["candidates"]
+
+    assert [extraction["words"][item["word_id"]]["text"] for item in (default, later)] == ["box", "extra"]
+    assert slot["selected"] == default["id"]
+    if distinct:
+        assert slot["alternates"] == [later["id"]]
+        assert "duplicate_of" not in later
+    else:
+        assert slot["alternates"] == []
+        assert later["duplicate_of"] == default["id"]
+
+
+def test_ranking_offers_at_most_two_alternates_and_groups_resized_copies():
+    shapes = []
+    for crossing in [(16, 16), (8, 8), (19, 24), (24, 12)]:
+        shape = Image.new("L", (32, 32), 0)
+        draw = ImageDraw.Draw(shape)
+        draw.line(((1, 1), crossing, (30, 30)), fill=255, width=3)
+        draw.line(((30, 1), crossing, (1, 30)), fill=255, width=3)
+        shapes.append(shape)
+    occurrences = [
+        ("default", shapes[0]), ("resized-default", shapes[0].resize((64, 64), Image.Resampling.NEAREST)),
+        ("high", shapes[1]), ("low", shapes[2]), ("right", shapes[3]),
+        ("resized-high", shapes[1].resize((64, 64), Image.Resampling.NEAREST)),
+    ]
+    mask = Image.new("L", (64 * len(occurrences), 64), 0)
+    candidates = []
+    for index, (key, shape) in enumerate(occurrences):
+        left = index * 64
+        mask.paste(shape, (left, 0))
+        candidates.append({"id": key, "box": [left, 0, left + shape.width, shape.height]})
+
+    slot = select_glyph_candidates(np.asarray(mask) > 0, "x", candidates)
+    assert slot["selected"] == "default"
+    assert slot["alternates"] == ["high", "low"]
+    assert [item["id"] for item in slot["candidates"]] == [item["id"] for item in candidates]
+    assert {item["id"]: item["duplicate_of"] for item in slot["candidates"] if "duplicate_of" in item} == {
+        "resized-default": "default", "resized-high": "high",
+    }

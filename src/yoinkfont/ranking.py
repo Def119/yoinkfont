@@ -1,4 +1,4 @@
-"""Prefer continuous ink when comparable crops are available for a letter."""
+"""Rank repeated ink crops and identify distinct alternate forms."""
 
 from string import ascii_lowercase
 from typing import NamedTuple
@@ -11,7 +11,6 @@ class InkShape(NamedTuple):
     size: tuple[int, int]
     pixels: np.ndarray
     nearby: np.ndarray
-    components: int
 
 
 def substantial_components(mask: np.ndarray) -> int:
@@ -45,33 +44,41 @@ def describe_ink(crop: np.ndarray) -> InkShape:
     pixels = np.asarray(gray.resize((32, 32), Image.Resampling.BOX)) >= 128
     binary = Image.fromarray(pixels.astype(np.uint8))
     nearby = np.asarray(binary.filter(ImageFilter.MaxFilter(5)), dtype=bool)
-    return InkShape(gray.size, pixels, nearby, substantial_components(pixels))
+    return InkShape(gray.size, pixels, nearby)
+
+
+def overlapping_ink(first: InkShape, second: InkShape, minimum: float) -> bool:
+    return (np.count_nonzero(first.pixels & second.nearby) >= minimum * first.pixels.sum()
+            and np.count_nonzero(second.pixels & first.nearby) >= minimum * second.pixels.sum())
 
 
 def comparable(first: InkShape, second: InkShape) -> bool:
     if any(min(a, b) < .75 * max(a, b) for a, b in zip(first.size, second.size)):
         return False
-    return (np.count_nonzero(first.pixels & second.nearby) >= .90 * first.pixels.sum()
-            and np.count_nonzero(second.pixels & first.nearby) >= .90 * second.pixels.sum())
+    return overlapping_ink(first, second, .90)
 
 
-def rank_candidates(ink: np.ndarray, character: str, candidates: list[dict]) -> list[dict]:
+def same_form(first: InkShape, second: InkShape) -> bool:
+    width, height = first.size
+    other_width, other_height = second.size
+    ratios = width * other_height, other_width * height
+    return min(ratios) >= .85 * max(ratios) and overlapping_ink(first, second, .96)
+
+
+def rank_candidates(character: str, candidates: list[dict], shapes: dict[str, InkShape]) -> list[dict]:
     # Dots and bars on these letters can be separate in complete handwriting.
     if len(candidates) < 2 or character not in ascii_lowercase or character in "fijt":
         return candidates
-    shapes = []
-    for candidate in candidates:
-        left, top, right, bottom = candidate["box"]
-        shapes.append(describe_ink(ink[top:bottom, left:right]))
-    connected = [(candidate, shape) for candidate, shape in zip(candidates, shapes, strict=True)
-                 if shape.components == 1]
+    components = {key: substantial_components(shape.pixels) for key, shape in shapes.items()}
+    connected = [candidate for candidate in candidates if components[candidate["id"]] == 1]
     preferred, review = [], []
     replacement = None
-    for candidate, shape in zip(candidates, shapes, strict=True):
-        if shape.components != 2:
+    for candidate in candidates:
+        key = candidate["id"]
+        if components[key] != 2:
             preferred.append(candidate)
             continue
-        match = next((peer for peer, peer_shape in connected if comparable(shape, peer_shape)), None)
+        match = next((peer for peer in connected if comparable(shapes[key], shapes[peer["id"]])), None)
         if match is None:
             preferred.append(candidate)
             continue
@@ -83,3 +90,33 @@ def rank_candidates(ink: np.ndarray, character: str, candidates: list[dict]) -> 
         preferred.remove(replacement)
         preferred.insert(0, replacement)
     return preferred + review
+
+
+def select_glyph_candidates(ink: np.ndarray, character: str, candidates: list[dict]) -> dict:
+    if len(candidates) < 2:
+        return {"character": character, "candidates": candidates, "alternates": [],
+                "selected": candidates[0]["id"] if candidates else None}
+
+    shapes = {}
+    for candidate in candidates:
+        left, top, right, bottom = candidate["box"]
+        shapes[candidate["id"]] = describe_ink(ink[top:bottom, left:right])
+
+    ranked = rank_candidates(character, candidates, shapes)
+    representatives = []
+    reported = []
+    for candidate in ranked:
+        if "review_reason" in candidate:
+            reported.append(candidate)
+            continue
+        key = candidate["id"]
+        duplicate = next((prior for prior in representatives if same_form(shapes[key], shapes[prior])), None)
+        if duplicate is None:
+            representatives.append(key)
+            reported.append(candidate)
+        else:
+            reported.append({**candidate, "duplicate_of": duplicate})
+
+    # The prompt targets up to three usable forms, including the default.
+    return {"character": character, "selected": ranked[0]["id"], "candidates": reported,
+            "alternates": representatives[1:3]}

@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image
 
 from .alignment import align_spans, find_extra_region, repair_word_boundaries
-from .ranking import rank_candidates
+from .ranking import select_glyph_candidates
 from .strokes import group_detached_strokes
 
 
@@ -270,13 +270,12 @@ def extract_page(mask_png: bytes, text: str) -> dict:
         warnings.append("Some word regions could not be split into the expected letters and punctuation.")
     glyphs = []
     for char, candidates in slots.items():
-        ranked = rank_candidates(ink, char, candidates)
-        if ranked and ranked[0]["id"] != candidates[0]["id"]:
-            preferred = words[ranked[0]["word_id"]]["text"]
+        slot = select_glyph_candidates(ink, char, candidates)
+        if slot["selected"] is not None and slot["selected"] != candidates[0]["id"]:
+            preferred = words[slot["candidates"][0]["word_id"]]["text"]
             earlier = words[candidates[0]["word_id"]]["text"]
             warnings.append(f"Preferred {char} in {preferred} over the crop with separate ink in {earlier}.")
-        glyphs.append({"character": char, "candidates": ranked,
-                       "selected": ranked[0]["id"] if ranked else None})
+        glyphs.append(slot)
     return {
         "lines": lines,
         "words": words,
