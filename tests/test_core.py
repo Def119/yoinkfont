@@ -308,7 +308,7 @@ def test_close_word_boundary_with_weak_spacing_withholds_neighboring_letters():
                for slot in extraction["glyphs"] for item in slot["candidates"])
 
 
-def detached_stroke_fixture(joined_neighbor: bool = False):
+def detached_stroke_fixture():
     payload, annotations = sample_page()
     words = {word["text"]: word for word in annotations}
     with Image.open(BytesIO(payload)) as original:
@@ -334,11 +334,18 @@ def detached_stroke_fixture(joined_neighbor: bool = False):
     draw.rectangle((left + 2, top, left + 5, bottom - 1), fill="#182a40")
     draw.rectangle((left + 8, top + 7, left + 15, top + 9), fill="#182a40")
     letter["box"] = (left + 2, top, left + 16, bottom)
-    if joined_neighbor:
-        c, k = words["quick"]["letters"][-2:]
-        y = c["baseline"] - 4
-        draw.line((c["box"][2] - 4, y, k["box"][0] + 8, y), fill="#182a40", width=2)
     return png(image), annotations
+
+
+def quick_join_fixture(bridge_width: int = 2, detached_dot: bool = False):
+    payload, annotations = detached_stroke_fixture() if detached_dot else sample_page()
+    quick = next(word for word in annotations if word["text"] == "quick")
+    c, k = quick["letters"][-2:]
+    with Image.open(BytesIO(payload)) as image:
+        y = c["baseline"] - 4
+        ImageDraw.Draw(image).line((c["box"][2] - 4, y, k["box"][0] + 8, y),
+                                   fill="#182a40", width=bridge_width)
+        return png(image), quick
 
 
 def test_offset_dots_and_crossbar_stay_with_their_glyphs_through_export():
@@ -363,7 +370,7 @@ def test_offset_dots_and_crossbar_stay_with_their_glyphs_through_export():
 
 
 def test_detached_dot_does_not_hide_a_joined_pair():
-    payload, _ = detached_stroke_fixture(joined_neighbor=True)
+    payload, annotated = quick_join_fixture(detached_dot=True)
     images, _ = prepare_page(payload)
     extraction = extract_page(images["mask"], PARAGRAPH)
     quick = next(word for word in extraction["words"] if word["text"] == "quick")
@@ -371,6 +378,9 @@ def test_detached_dot_does_not_hide_a_joined_pair():
 
     assert quick["status"] == "review"
     assert "Detached ink" in quick["reason"]
+    cut = quick["proposed_cut"]
+    assert cut["after_index"] == 3
+    assert annotated["letters"][3]["box"][2] <= cut["x"] < annotated["letters"][4]["box"][0]
     with Image.open(BytesIO(images["mask"])) as mask:
         assert len(runs((np.asarray(mask.crop(quick["box"])) < 128).any(axis=0))) == len("quick")
     assert following["text"] == "lunch"
@@ -386,3 +396,42 @@ def test_dot_between_two_plausible_stems_needs_review():
     ink[9:31, 14:17] = True
 
     assert group_detached_strokes(ink, runs(ink.any(axis=0)), "ii") == []
+
+
+def test_thin_join_proposes_a_cut_without_selecting_the_joined_crops():
+    payload, annotated = quick_join_fixture()
+    images, _ = prepare_page(payload)
+    extraction = extract_page(images["mask"], PARAGRAPH)
+    quick = next(word for word in extraction["words"] if word["text"] == "quick")
+
+    assert quick["status"] == "review"
+    cut = quick["proposed_cut"]
+    assert cut["after_index"] == 3
+    assert annotated["letters"][3]["box"][2] <= cut["x"] < annotated["letters"][4]["box"][0]
+    assert cut["top"] <= annotated["letters"][3]["baseline"] - 4 < cut["bottom"]
+    assert all(item["word_id"] != quick["id"]
+               for slot in extraction["glyphs"] for item in slot["candidates"])
+    assert any("cut between c and k in quick" in warning for warning in extraction["warnings"])
+
+
+def test_broad_join_stays_in_review_without_a_cut():
+    payload, _ = quick_join_fixture(bridge_width=12)
+    images, _ = prepare_page(payload)
+    extraction = extract_page(images["mask"], PARAGRAPH)
+    quick = next(word for word in extraction["words"] if word["text"] == "quick")
+
+    assert quick["status"] == "review"
+    assert "proposed_cut" not in quick
+
+
+def test_two_plausible_cut_locations_stay_in_review():
+    mask = Image.new("L", (240, 150), 255)
+    draw = ImageDraw.Draw(mask)
+    for left in (30, 45, 60, 78):
+        draw.rectangle((left, 45, left + 6, 74), fill=0)
+    draw.line((36, 57, 60, 57), fill=0, width=2)
+    extraction = extract_page(png(mask), "cat")
+
+    word, = extraction["words"]
+    assert word["status"] == "review"
+    assert "proposed_cut" not in word

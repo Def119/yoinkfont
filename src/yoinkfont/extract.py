@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from io import BytesIO
 from time import perf_counter
 
@@ -59,6 +60,65 @@ def find_character_spans(strip: np.ndarray) -> list[tuple[int, int]]:
             continue
         spans.append((left, right))
     return merge_runs(spans, max(1, round(height * .035)))
+
+
+def narrow_bridges(ink: np.ndarray) -> Iterator[tuple[int, int, int]]:
+    rows = np.flatnonzero(ink.any(axis=1))
+    height = int(rows[-1] - rows[0]) + 1
+    if height < 12:
+        return
+    min_side = max(3, round(height * .20))
+    max_bridge = max(2, round(height * .12))
+    profile = ink.sum(axis=0)
+    for start, end in runs(profile <= max_bridge):
+        if (start < min_side or len(profile) - end < min_side
+                or end - start > .42 * height):
+            continue
+        if min(profile[:start].max(), profile[end:].max()) < .30 * height:
+            continue
+        x = (start + end) // 2
+        right = np.pad(ink[:, x], 1)
+        # Diagonal contacts count as connected ink across the same cut.
+        contact = ink[:, x - 1] & (right[:-2] | right[1:-1] | right[2:])
+        bands = runs(contact)
+        if len(bands) == 1 and bands[0][1] - bands[0][0] <= max_bridge:
+            top, bottom = bands[0]
+            yield x, top, bottom
+
+
+def propose_join_cut(strip: np.ndarray, spans: list[tuple[int, int]], token: str,
+                     detached_review: bool) -> dict | None:
+    """Find one reviewable cut when one split accounts for the expected letters."""
+    if len(token) < 2 or not token.isalpha() or len(spans) != len(token) - 1 + detached_review:
+        return None
+    widths = [right - left for left, right in spans]
+    index = widths.index(max(widths))
+    other_width = max(widths[:index] + widths[index + 1:], default=0)
+    # A curved stroke in a normal-width letter can also have a thin profile.
+    if widths[index] < 1.35 * other_width:
+        return None
+    left, right = spans[index]
+    proposal = None
+    for local_x, top, bottom in narrow_bridges(strip[:, left:right]):
+        x = left + local_x
+        after_index = index
+        if detached_review:
+            split = [*spans[:index], (left, x), (x, right), *spans[index + 1:]]
+            grouped = group_detached_strokes(strip, split, token)
+            if not grouped:
+                continue
+            after_index = next(
+                (i for i, (before, after) in enumerate(zip(grouped, grouped[1:]))
+                 if before[1] == x == after[0]),
+                None,
+            )
+            if after_index is None:
+                continue
+        if proposal is not None:
+            return None
+        proposal = {"x": x, "top": top, "bottom": bottom, "after_index": after_index,
+                    "reason": "A narrow ink connection separates two supported letter crops."}
+    return proposal
 
 
 def place_glyph_baselines(glyphs: list[tuple[str, dict]]) -> None:
@@ -131,7 +191,7 @@ def extract_page(mask_png: bytes, text: str) -> dict:
                              [(start - left, end - left) for start, end in parts]))
 
     glyphs_by_line: dict[int, list[tuple[str, dict]]] = {}
-    regrouped_words, stroke_reviews = [], []
+    regrouped_words, stroke_reviews, cut_warnings = [], [], []
     for index, (left, top, right, bottom, baseline, token, parts) in enumerate(detected):
         word = {"id": index, "box": [left, top, right, bottom], "text": None,
                 "status": "unmatched"}
@@ -144,23 +204,27 @@ def extract_page(mask_png: bytes, text: str) -> dict:
             continue
         word["text"] = token
         strip = ink[top:bottom, left:right]
-        if len(token) > 1 and any(char in token for char in "ijt"):
-            columns = runs(strip.any(axis=0))
-            grouped = group_detached_strokes(strip, columns, token)
-            if grouped:
-                parts = grouped
-                regrouped_words.append(token)
-            elif grouped == []:
-                word["status"] = "review"
+        columns = runs(strip.any(axis=0))
+        grouped = group_detached_strokes(strip, columns, token) if len(token) > 1 else None
+        if grouped:
+            parts = grouped
+            regrouped_words.append(token)
+        elif parts is None:
+            parts = [(0, right - left)] if len(token) == 1 else columns
+        detached_review = grouped == []
+        if detached_review or len(parts) != len(token):
+            word["status"] = "review"
+            if detached_review:
                 word["reason"] = "Detached ink could not be assigned to one crop per letter."
                 stroke_reviews.append(token)
-                continue
-            elif parts is None:
-                parts = columns
-        if parts is None:
-            parts = [(0, right - left)] if len(token) == 1 else runs(strip.any(axis=0))
-        if len(parts) != len(token):
-            word["status"] = "review"
+            cut = propose_join_cut(strip, columns, token, detached_review)
+            if cut is not None:
+                cut["x"] += left
+                cut["top"] += top
+                cut["bottom"] += top
+                word["proposed_cut"] = cut
+                offset = cut["after_index"]
+                cut_warnings.append(f"Proposed cut between {token[offset]} and {token[offset + 1]} in {token}.")
             continue
         word["status"] = "proposed"
         line_glyphs = glyphs_by_line.setdefault(top, [])
@@ -199,7 +263,9 @@ def extract_page(mask_png: bytes, text: str) -> dict:
         warnings.append("Grouped detached strokes in " + ", ".join(dict.fromkeys(regrouped_words)) + ".")
     if stroke_reviews:
         warnings.append("Detached ink needs review in " + ", ".join(dict.fromkeys(stroke_reviews)) + ".")
-    if any(word["status"] == "review" and "reason" not in word for word in words):
+    warnings.extend(cut_warnings)
+    if any(word["status"] == "review" and "reason" not in word and "proposed_cut" not in word
+           for word in words):
         warnings.append("Some word regions could not be split into the expected letters and punctuation.")
     return {
         "lines": lines,
