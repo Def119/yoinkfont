@@ -6,6 +6,7 @@ let report;
 let faces = [];
 let sourceAvailable = false;
 let sourceExpiryTimer;
+let cropPreview;
 
 function notice(message, error = false) {
   el("status").textContent = message;
@@ -43,7 +44,7 @@ function reset() {
   el("source-retention").hidden = true;
   faces.forEach((face) => document.fonts.delete(face));
   faces = [];
-  for (const id of ["matches", "mask", "timings", "downloads", "font-panes", "source-box", "mask-box"]) el(id).hidden = true;
+  for (const id of ["matches", "mask", "timings", "downloads", "font-panes"]) el(id).hidden = true;
   hideSelection();
   el("source").hidden = false;
   el("source-empty").hidden = true;
@@ -108,16 +109,20 @@ function showSourceRetention(state) {
 
 function hideSelection() {
   for (const name of ["source", "mask"]) {
-    el(name + "-box").hidden = el(name + "-baseline").hidden = true;
+    el(name + "-box").hidden = el(name + "-baseline").hidden = el(name + "-cut").hidden = true;
   }
+  for (const button of el("matches").querySelectorAll("button[aria-pressed=true]")) {
+    button.setAttribute("aria-pressed", "false");
+  }
+  cropPreview = null;
   el("crop").hidden = true;
   el("candidates").replaceChildren();
 }
 
-function showBox(box, description, selectedButton, baseline) {
+function showBox(box, description, selectedButton, {baseline, cut, magnify = false} = {}) {
+  const [left, top, right, bottom] = box;
   for (const name of ["source", "mask"]) {
     const overlay = el(name + "-box");
-    const [left, top, right, bottom] = box;
     overlay.style.left = (100 * left / page.width) + "%";
     overlay.style.top = (100 * top / page.height) + "%";
     overlay.style.width = (100 * (right - left) / page.width) + "%";
@@ -128,11 +133,54 @@ function showBox(box, description, selectedButton, baseline) {
     guide.style.left = overlay.style.left;
     guide.style.width = overlay.style.width;
     if (baseline !== undefined) guide.style.top = (100 * baseline / page.height) + "%";
+    const cutGuide = el(name + "-cut");
+    cutGuide.hidden = !cut;
+    if (cut) {
+      cutGuide.style.left = (100 * cut.x / page.width) + "%";
+      cutGuide.style.top = overlay.style.top;
+      cutGuide.style.height = overlay.style.height;
+    }
   }
   el("selection").textContent = description;
   selectedButton.parentElement.querySelectorAll("button[aria-pressed=true]").forEach(
     (button) => button.setAttribute("aria-pressed", "false"));
   selectedButton.setAttribute("aria-pressed", "true");
+  cropPreview = magnify ? {box, cut} : null;
+  drawCrop();
+}
+
+function drawCrop() {
+  const mask = el("mask");
+  const canvas = el("crop");
+  canvas.hidden = true;
+  if (!cropPreview || !mask.complete || !mask.naturalWidth) return;
+  const {box, cut} = cropPreview;
+  const [x, y, right, bottom] = box;
+  const w = right - x;
+  const h = bottom - y;
+  const ratio = Math.min(6, (cut ? 280 : 140) / Math.max(w, h));
+  canvas.width = Math.max(1, Math.round(w * ratio));
+  canvas.height = Math.max(1, Math.round(h * ratio));
+  const context = canvas.getContext("2d");
+  context.imageSmoothingEnabled = false;
+  context.drawImage(mask, x, y, w, h, 0, 0, canvas.width, canvas.height);
+  if (cut) {
+    const markX = (cut.x - x) * canvas.width / w;
+    context.strokeStyle = getComputedStyle(canvas).getPropertyValue("--negative").trim();
+    context.beginPath();
+    context.setLineDash([4, 4]);
+    context.moveTo(markX, 0);
+    context.lineTo(markX, canvas.height);
+    context.stroke();
+    context.beginPath();
+    context.setLineDash([]);
+    context.lineWidth = 2;
+    context.moveTo(markX, (cut.top - y) * canvas.height / h);
+    context.lineTo(markX, (cut.bottom - y) * canvas.height / h);
+    context.stroke();
+  }
+  canvas.setAttribute("aria-label", cut ? "Magnified word with proposed cut" : "Magnified ink crop");
+  canvas.hidden = false;
 }
 
 function inspectGlyph(slot, candidate, button) {
@@ -149,20 +197,16 @@ function inspectGlyph(slot, candidate, button) {
   } else if (candidate.review_reason) {
     description += " · " + candidate.review_reason;
   }
-  showBox(candidate.box, description, button, candidate.baseline);
-  const mask = el("mask");
-  if (!mask.complete || !mask.naturalWidth) return;
-  const canvas = el("crop");
-  const [x, y, right, bottom] = candidate.box;
-  const w = right - x;
-  const h = bottom - y;
-  const ratio = Math.min(6, 140 / Math.max(w, h));
-  canvas.width = Math.max(1, Math.round(w * ratio));
-  canvas.height = Math.max(1, Math.round(h * ratio));
-  const context = canvas.getContext("2d");
-  context.imageSmoothingEnabled = false;
-  context.drawImage(mask, x, y, w, h, 0, 0, canvas.width, canvas.height);
-  canvas.hidden = false;
+  showBox(candidate.box, description, button, {baseline: candidate.baseline, magnify: true});
+}
+
+function showSourceView() {
+  const view = el("view").value;
+  const source = el("source");
+  source.src = asset(view);
+  source.alt = view === "normalized" ? "Normalized page with even lighting"
+    : page.perspective_corrected || page.deskew_angle_deg
+      ? "Uploaded page with geometry corrected" : "Uploaded page, oriented and scaled";
 }
 
 function token(parent, label, warning, action) {
@@ -175,16 +219,60 @@ function token(parent, label, warning, action) {
   parent.append(button);
 }
 
+function showLetterSlots({glyphs, words}, ready) {
+  const review = el("review-slots");
+  const other = el("other-slots");
+  review.replaceChildren();
+  other.replaceChildren();
+
+  function addSlot(parent, slot, status) {
+    const label = slot.character + (status ? " · " + status : "");
+    token(parent, label, !slot.selected || Boolean(status), (button) => {
+      hideSelection();
+      if (!slot.selected) {
+        button.setAttribute("aria-pressed", "true");
+        el("selection").textContent = "No usable crop for “" + slot.character + "”.";
+        return;
+      }
+      inspectGlyph(slot, slot.candidates.find((candidate) => candidate.id === slot.selected), button);
+      if (slot.candidates.length > 1) {
+        for (const candidate of slot.candidates) {
+          const word = words[candidate.word_id];
+          const detail = candidate.review_reason ? " · flagged"
+            : slot.alternates?.includes(candidate.id) ? " · alternate" : "";
+          token(el("candidates"), word.text + " · " + (word.id + 1) + detail,
+            Boolean(candidate.review_reason), (choice) => inspectGlyph(slot, candidate, choice));
+        }
+      }
+    });
+  }
+
+  if (ready) {
+    for (const slot of glyphs.filter((slot) => !slot.selected)) addSlot(review, slot, "missing");
+  }
+  for (const slot of glyphs) {
+    if (ready && !slot.selected) continue;
+    if (slot.candidates.some((candidate) => candidate.review_reason)) {
+      addSlot(review, slot, "flagged crop");
+    } else {
+      addSlot(other, slot);
+    }
+  }
+  el("letter-review").hidden = !review.childElementCount;
+  el("letter-list").hidden = !other.childElementCount;
+  el("letter-list-title").textContent = review.childElementCount ? "Other letters" : "Letters";
+}
+
 function showRun(job) {
   page = job.result;
   const extraction = page.extraction;
-  el("source").src = asset("original");
-  el("source").alt = page.perspective_corrected || page.deskew_angle_deg
-    ? "Uploaded page with geometry corrected" : "Uploaded page, oriented and scaled";
+  el("view").value = "original";
+  el("view").options[0].textContent = page.perspective_corrected || page.deskew_angle_deg
+    ? "Aligned photo" : "Photo";
+  showSourceView();
   el("mask").src = asset("mask");
   el("mask").hidden = el("matches").hidden = el("timings").hidden = false;
   el("mask-empty").hidden = true;
-  el("view").value = "original";
   el("view").disabled = false;
   const geometry = [page.width + " × " + page.height + " px"];
   if (page.perspective_corrected) geometry.push("Perspective corrected");
@@ -206,40 +294,31 @@ function showRun(job) {
   const ready = extraction.glyphs.filter((slot) => slot.selected).length;
   el("coverage").textContent = ready + " of " + extraction.glyphs.length + " character slots have candidates.";
   el("compile").disabled = !ready;
-  for (const id of ["lines", "words", "slots", "warnings"]) el(id).replaceChildren();
+  for (const id of ["lines", "words", "warnings"]) el(id).replaceChildren();
   el("selection").textContent = "Choose a line, word, or letter to locate it on the page.";
   extraction.lines.forEach((line, index) => {
     const label = "Line " + (index + 1);
     token(el("lines"), label, false, (button) => {
       hideSelection();
-      showBox(line.box, label, button, line.baseline);
+      showBox(line.box, label, button, {baseline: line.baseline});
     });
   });
   for (const word of extraction.words) {
     token(el("words"), word.text ?? "Region " + (word.id + 1), word.status !== "proposed",
       (button) => {
         hideSelection();
-        showBox(word.box, (word.text || "Unmatched region") + " · " + word.status, button);
+        const cut = word.proposed_cut;
+        let description = (word.text || "Unmatched region") + " · " + word.status;
+        if (cut) {
+          const offset = cut.after_index;
+          description += " · proposed cut between “" + word.text[offset] + "” and “" + word.text[offset + 1] + "”";
+        } else if (word.reason) {
+          description += " · " + word.reason;
+        }
+        showBox(word.box, description, button, {cut, magnify: Boolean(cut)});
       });
   }
-  for (const slot of extraction.glyphs) {
-    token(el("slots"), slot.character, !slot.selected, (button) => {
-      hideSelection();
-      if (!slot.selected) {
-        el("selection").textContent = "No usable crop for “" + slot.character + "”.";
-        return;
-      }
-      inspectGlyph(slot, slot.candidates.find((candidate) => candidate.id === slot.selected), button);
-      if (slot.candidates.length > 1) {
-        for (const candidate of slot.candidates) {
-          const word = extraction.words[candidate.word_id];
-          const alternate = slot.alternates?.includes(candidate.id) ? " · alternate" : "";
-          token(el("candidates"), word.text + " · " + (word.id + 1) + alternate,
-            Boolean(candidate.review_reason), (choice) => inspectGlyph(slot, candidate, choice));
-        }
-      }
-    });
-  }
+  showLetterSlots(extraction, ready);
   for (const warning of extraction.warnings) {
     const paragraph = document.createElement("p");
     paragraph.textContent = warning;
@@ -355,7 +434,8 @@ async function start(useSample) {
 
 el("upload").addEventListener("submit", (event) => { event.preventDefault(); start(false); });
 el("sample").addEventListener("click", () => start(true));
-el("view").addEventListener("change", () => { el("source").src = asset(el("view").value); });
+el("view").addEventListener("change", showSourceView);
+el("mask").addEventListener("load", drawCrop);
 el("text").addEventListener("input", renderText);
 el("size").addEventListener("change", renderText);
 el("compile").addEventListener("click", async () => {

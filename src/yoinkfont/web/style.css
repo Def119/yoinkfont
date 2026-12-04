@@ -52,11 +52,14 @@ button:hover:not(:disabled), .download:hover { text-decoration: underline; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .help, .status, #dimensions, #mask-empty { color: var(--muted); }
 .error { color: var(--negative); }
+#inspect .panes .headline { min-height: 44px; align-items: center; margin-bottom: 8px; }
+#inspect .panes h3 { margin-bottom: 0; }
 .paper { position: relative; background: var(--raised); }
 .paper img { display: block; width: 100%; }
 .paper p { min-height: 96px; align-content: center; padding: 16px; margin: 0; }
 .box { position: absolute; border: 2px solid var(--accent); pointer-events: none; }
 .baseline { position: absolute; border-bottom: 1px dashed var(--accent); pointer-events: none; }
+.cut-guide { position: absolute; border-left: 2px dashed var(--negative); transform: translateX(-50%); pointer-events: none; }
 #crop { max-width: 100%; border: 1px solid var(--border); margin-bottom: 10px; }
 .timings { gap: 12px 24px; padding: 12px 0; font-variant-numeric: tabular-nums; }
 .timings div { display: flex; gap: 8px; }
