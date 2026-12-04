@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 
 from yoinkfont.alignment import align_spans
 from yoinkfont.compiler import compile_font, reference_extraction, trace_glyph
-from yoinkfont.extract import extract_page, find_line_spans, place_glyph_baselines
+from yoinkfont.extract import extract_page, find_line_spans, merge_runs, place_glyph_baselines, runs
 from yoinkfont.fixture import sample_page
 from yoinkfont.preprocess import ImageIssue, png, prepare_page
 from yoinkfont.prompts import PARAGRAPH, coverage, expected_text
@@ -246,3 +246,62 @@ def test_ambiguous_extra_word_withholds_positional_labels():
     assert any("37 word regions" in warning for warning in result["warnings"])
     assert all(word["text"] is None for word in result["words"])
     assert not any(slot["selected"] for slot in result["glyphs"])
+
+
+def word_spacing_fixture(split_word: bool, close_words: bool, gap: int = 14):
+    payload, annotations = sample_page()
+    with Image.open(BytesIO(payload)) as page:
+        spaced = Image.new("RGB", page.size, page.getpixel((0, 0)))
+        and_start = annotations[2]["letters"][0]["box"][0]
+        maya_end = annotations[1]["letters"][-1]["box"][2]
+        close_shift = maya_end + gap - and_start if close_words else 0
+        for word_index, word in enumerate(annotations):
+            for offset, letter in enumerate(word["letters"]):
+                left, top, right, bottom = letter["box"]
+                shift = close_shift if 2 <= word_index < 9 else 0
+                after_split = (word_index == 4 and offset >= 2) or 4 < word_index < 9
+                if split_word and after_split:
+                    shift += 28
+                spaced.paste(page.crop(letter["box"]), (left + shift, top))
+                letter["box"] = (left + shift, top, right + shift, bottom)
+    return png(spaced), annotations
+
+
+@pytest.mark.parametrize(("split_word", "close_words"), [(True, False), (False, True), (True, True)])
+def test_word_boundaries_recover_after_a_spacing_change(split_word, close_words):
+    payload, annotations = word_spacing_fixture(split_word, close_words)
+    images, _ = prepare_page(payload)
+    with Image.open(BytesIO(images["mask"])) as mask:
+        ink = np.asarray(mask.convert("L")) < 128
+    top, bottom = find_line_spans(ink)[0]
+    columns = runs(ink[top:bottom].any(axis=0))
+    assert len(merge_runs(columns, max(7, round((bottom - top) * .47)))) == (
+        9 + split_word - close_words
+    )
+
+    extraction = extract_page(images["mask"], PARAGRAPH)
+    assert [word["text"] for word in extraction["words"]] == [word["text"] for word in annotations]
+    assert all(word["status"] == "proposed" for word in extraction["words"])
+    assert any("rejoined" in warning for warning in extraction["warnings"]) == split_word
+    assert any("separated" in warning for warning in extraction["warnings"]) == close_words
+    assert sum(len(slot["candidates"]) for slot in extraction["glyphs"]) == len("".join(PARAGRAPH.split()))
+    for slot in extraction["glyphs"]:
+        for candidate in slot["candidates"]:
+            word_id, offset = map(int, candidate["id"].split("-"))
+            label = annotations[word_id]["letters"][offset]
+            assert slot["character"] == label["character"]
+            assert all(abs(actual - expected) < 5
+                       for actual, expected in zip(candidate["box"], label["box"], strict=True))
+
+
+def test_close_word_boundary_with_weak_spacing_withholds_neighboring_letters():
+    payload, _ = word_spacing_fixture(split_word=True, close_words=True, gap=4)
+    images, _ = prepare_page(payload)
+    extraction = extract_page(images["mask"], PARAGRAPH)
+
+    words = extraction["words"]
+    assert [word["text"] for word in words[:5]] == ["Today", None, None, "I", "packed"]
+    assert [word["status"] for word in words[1:3]] == ["unmatched", "unmatched"]
+    assert any("spacing" in warning and "withheld" in warning for warning in extraction["warnings"])
+    assert all(item["word_id"] not in {1, 2}
+               for slot in extraction["glyphs"] for item in slot["candidates"])

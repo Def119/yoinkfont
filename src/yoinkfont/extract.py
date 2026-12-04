@@ -4,7 +4,7 @@ from time import perf_counter
 import numpy as np
 from PIL import Image
 
-from .alignment import align_spans, find_extra_region
+from .alignment import align_spans, find_extra_region, repair_word_boundaries
 
 
 def runs(occupied: np.ndarray) -> list[tuple[int, int]]:
@@ -81,6 +81,7 @@ def extract_page(mask_png: bytes, text: str) -> dict:
     line_spans = find_line_spans(ink)
     lines, words, slots = [], [], {char: [] for char in sorted(set("".join(text.split())))}
     detected, strips = [], []
+    column_spans, word_gap_limits = [], []
     expected = text.split()
     for top, bottom in line_spans:
         height = bottom - top
@@ -88,7 +89,10 @@ def extract_page(mask_png: bytes, text: str) -> dict:
         if not strip.any():
             continue
         columns = runs(strip.any(axis=0))
-        word_spans = merge_runs(columns, max(7, round(height * 0.47)))
+        word_gap_limit = max(7, round(height * 0.47))
+        word_spans = merge_runs(columns, word_gap_limit)
+        column_spans.append(columns)
+        word_gap_limits.append(word_gap_limit)
         # The median bottom of narrow runs is a first estimate of the writing line.
         bottoms = [np.where(strip[:, x0:x1])[0].max() + top + 1
                    for x0, x1 in columns]
@@ -106,21 +110,24 @@ def extract_page(mask_png: bytes, text: str) -> dict:
             for left, top, right, bottom, *_ in detected
         ]
         extra_region = find_extra_region(region_lengths, expected)
-    skipped = []
-    used_fallback = False
-    if not usable_alignment and extra_region is None:
-        character_spans = [find_character_spans(ink[top:bottom]) for top, bottom, _ in strips]
-        matches, skipped = align_spans(character_spans, expected)
-        if matches:
-            used_fallback = True
-            detected = []
-            for match in matches:
-                top, bottom, baseline = strips[match.line]
-                parts = character_spans[match.line][match.start:match.end]
-                left, right = parts[0][0], parts[-1][1]
-                token = expected[match.word] if match.certain else None
-                detected.append((left, top, right, bottom, baseline, token,
-                                 [(start - left, end - left) for start, end in parts]))
+    matches, skipped = [], []
+    matched_spans = column_spans
+    repair = repair_word_boundaries(column_spans, word_gap_limits, expected)
+    if repair:
+        matches = repair.matches
+        usable_alignment = False
+    elif not usable_alignment and extra_region is None:
+        matched_spans = [find_character_spans(ink[top:bottom]) for top, bottom, _ in strips]
+        matches, skipped = align_spans(matched_spans, expected)
+    if matches:
+        detected = []
+        for match in matches:
+            top, bottom, baseline = strips[match.line]
+            parts = matched_spans[match.line][match.start:match.end]
+            left, right = parts[0][0], parts[-1][1]
+            token = expected[match.word] if match.certain else None
+            detected.append((left, top, right, bottom, baseline, token,
+                             [(start - left, end - left) for start, end in parts]))
 
     glyphs_by_line: dict[int, list[tuple[str, dict]]] = {}
     for index, (left, top, right, bottom, baseline, token, parts) in enumerate(detected):
@@ -159,9 +166,16 @@ def extract_page(mask_png: bytes, text: str) -> dict:
         warnings.append(f"Region {extra_region + 1} appears to be an extra word and was left unlabeled.")
     if skipped:
         warnings.append("Likely omitted prompt word: " + ", ".join(skipped) + ".")
-    if used_fallback and any(word["status"] == "unmatched" for word in words):
-        warnings.append("Some word labels were withheld because more than one alignment fit the ink.")
-    if not usable_alignment and extra_region is None and not used_fallback:
+    if repair and repair.rejoined:
+        warnings.append("Two regions were rejoined across a wide gap inside a prompt word.")
+    if repair and repair.separated:
+        warnings.append("Two prompt words were separated at a narrow space inside one region.")
+    if matches and any(not match.certain for match in matches):
+        if repair:
+            warnings.append("The spacing did not establish a word boundary. Its neighboring labels were withheld.")
+        else:
+            warnings.append("Some word labels were withheld because more than one alignment fit the ink.")
+    if not usable_alignment and extra_region is None and not matches:
         warnings.append(
             f"Found {len(detected)} word regions for {len(expected)} expected words. "
             "Check the prompt, framing, and spacing between words."

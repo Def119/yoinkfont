@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from functools import lru_cache
+from itertools import pairwise
 from math import inf
 from statistics import median
 from typing import NamedTuple
@@ -13,6 +14,56 @@ class WordMatch(NamedTuple):
     end: int
     word: int
     certain: bool = False
+
+
+class BoundaryRepair(NamedTuple):
+    matches: list[WordMatch]
+    rejoined: bool
+    separated: bool
+
+
+def repair_word_boundaries(
+    lines: list[list[tuple[int, int]]], gap_limits: list[int], expected: list[str],
+) -> BoundaryRepair | None:
+    """Reconcile one split and one merged region using complete, same-line letters."""
+    if sum(map(len, lines)) != sum(map(len, expected)):
+        return None
+
+    matches = []
+    removed_count = added_count = 0
+    separated = False
+    for line, (spans, gap_limit) in enumerate(zip(lines, gap_limits, strict=True)):
+        line_matches = []
+        offset = 0
+        while offset < len(spans):
+            word = len(matches) + len(line_matches)
+            end = offset + len(expected[word])
+            if end > len(spans):
+                return None
+            line_matches.append(WordMatch(line, offset, end, word))
+            offset = end
+
+        gaps = {index: right[0] - left[1]
+                for index, (left, right) in enumerate(pairwise(spans), 1)}
+        region_ends = {index for index, gap in gaps.items() if gap > gap_limit}
+        word_ends = {match.end for match in line_matches[:-1]}
+        added = word_ends - region_ends
+        removed_count += len(region_ends - word_ends)
+        added_count += len(added)
+        if removed_count > 1 or added_count > 1:
+            return None
+
+        weak = set()
+        if added:
+            typical = median(gap for gap in gaps.values() if gap <= gap_limit)
+            weak = {index for index in added if gaps[index] < max(2, 1.5 * typical)}
+            separated |= bool(added - weak)
+        matches.extend(match._replace(certain=match.start not in weak and match.end not in weak)
+                       for match in line_matches)
+
+    if removed_count or added_count:
+        return BoundaryRepair(matches, bool(removed_count), separated)
+    return None
 
 
 def find_extra_region(region_lengths: list[int], expected: list[str]) -> int | None:
