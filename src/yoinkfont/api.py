@@ -1,6 +1,6 @@
 from pathlib import Path
 from time import time
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -89,13 +89,12 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(409, "The extraction is not ready.")
         return result
 
-    @app.patch("/v1/projects/{project_id}/glyphs/{codepoint}")
-    def select_glyph(project_id: str, codepoint: int, selection: CandidateSelection):
+    def edit_glyph(project_id: str, codepoint: int, candidate_id: str, revision: int,
+                   operation: Literal["select", "exclude", "restore"]):
         if not 0 <= codepoint <= 0x10FFFF:
             raise HTTPException(422, "Use the letter's Unicode code point.")
         try:
-            return database.select_candidate(project_id, chr(codepoint), selection.candidate_id,
-                                             selection.revision)
+            return database.edit_candidate(project_id, chr(codepoint), candidate_id, revision, operation)
         except KeyError as exc:
             raise HTTPException(422, exc.args[0]) from exc
         except LookupError as exc:
@@ -104,6 +103,20 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(410, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
+
+    @app.patch("/v1/projects/{project_id}/glyphs/{codepoint}")
+    def select_glyph(project_id: str, codepoint: int, selection: CandidateSelection):
+        return edit_glyph(project_id, codepoint, selection.candidate_id, selection.revision, "select")
+
+    @app.delete("/v1/projects/{project_id}/glyphs/{codepoint}/alternates/{candidate_id}")
+    def exclude_glyph_candidate(project_id: str, codepoint: int, candidate_id: str,
+                                revision: Annotated[int, Query(ge=0)]):
+        return edit_glyph(project_id, codepoint, candidate_id, revision, "exclude")
+
+    @app.put("/v1/projects/{project_id}/glyphs/{codepoint}/alternates/{candidate_id}")
+    def restore_glyph_candidate(project_id: str, codepoint: int, candidate_id: str,
+                                revision: Annotated[int, Query(ge=0)]):
+        return edit_glyph(project_id, codepoint, candidate_id, revision, "restore")
 
     @app.post("/v1/projects/{project_id}/compile", status_code=202)
     def compile_project(project_id: str, revision: Annotated[int | None, Query(ge=0)] = None):

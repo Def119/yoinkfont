@@ -6,7 +6,7 @@ from fontTools.ttLib import TTFont
 from yoinkfont.api import create_app
 from yoinkfont.store import Store
 from yoinkfont.worker import run_next
-from test_core import damaged_x_fixture
+from test_core import alternate_x_fixture, damaged_x_fixture
 
 
 def test_sample_uses_normal_upload_job_and_exports_both_formats(tmp_path):
@@ -139,3 +139,59 @@ def test_late_compile_cannot_publish_after_candidate_edit(tmp_path):
         assert client.get(base + "/assets/woff2?revision=0").status_code == 404
         assert client.get(base + "/assets/woff2").content == font
         assert client.get(latest["status_url"]).json()["revision"] == 1
+
+
+def test_exclude_and_restore_an_alternate_without_changing_the_default(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        image = alternate_x_fixture()
+        upload = client.post("/v1/projects", files={"image": ("alternate-x.png", image, "image/png")}).json()
+        assert run_next(store)
+        project = upload["project_id"]
+        base = "/v1/projects/" + project
+        glyph_url = base + "/glyphs"
+
+        def x_slot(result):
+            return next(slot for slot in result["glyphs"] if slot["character"] == "x")
+
+        original = x_slot(client.get(glyph_url).json())
+        selected, alternate = original["candidates"]
+        assert original["alternates"] == [alternate["id"]]
+        path = glyph_url + "/120/alternates/"
+        alternate_path = path + alternate["id"]
+        assert client.delete(path + selected["id"] + "?revision=0").status_code == 409
+        first_compile = client.post(base + "/compile?revision=0").json()
+        assert run_next(store)
+
+        result = client.delete(alternate_path + "?revision=0")
+        assert result.status_code == 200
+        reviewed = result.json()
+        assert reviewed["revision"] == 1
+        assert x_slot(reviewed)["candidates"] == [selected]
+        assert x_slot(reviewed)["alternates"] == []
+        assert x_slot(reviewed)["excluded_candidates"] == [alternate]
+        assert x_slot(reviewed)["selected"] == original["selected"]
+        assert Store(tmp_path).glyphs(project) == reviewed
+        assert client.delete(alternate_path + "?revision=1").json() == reviewed
+        assert client.put(alternate_path + "?revision=0").status_code == 409
+        assert client.patch(glyph_url + "/120", json={
+            "candidate_id": alternate["id"], "revision": 1,
+        }).status_code == 409
+        automatic = client.get(upload["status_url"]).json()["result"]["extraction"]
+        assert x_slot(automatic)["alternates"] == [alternate["id"]]
+
+        assert client.get(base + "/assets/ttf").status_code == 404
+        second_compile = client.post(base + "/compile?revision=1").json()
+        assert second_compile["job_id"] != first_compile["job_id"]
+        assert run_next(store)
+        outlines = []
+        for url in ("/assets/ttf?revision=0", "/assets/ttf?revision=1", "/assets/woff2?revision=1"):
+            with TTFont(BytesIO(client.get(base + url).content)) as font:
+                table = font["glyf"]
+                outlines.append(table[font.getBestCmap()[ord("x")]].getCoordinates(table))
+        assert outlines[0] == outlines[1] == outlines[2]
+
+        restored = client.put(alternate_path + "?revision=1").json()
+        assert restored["revision"] == 2
+        assert x_slot(restored) == original
+        assert client.put(alternate_path + "?revision=2").json() == restored

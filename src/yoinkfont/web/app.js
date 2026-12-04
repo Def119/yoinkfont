@@ -12,6 +12,10 @@ let inspectedCrop;
 let savingCrop = false;
 let compiling = false;
 
+function disableCropActions(disabled) {
+  for (const button of el("crop-actions").querySelectorAll("button")) button.disabled = disabled;
+}
+
 function notice(message, error = false) {
   el("status").textContent = message;
   el("status").classList.toggle("error", error);
@@ -131,6 +135,9 @@ function hideSelection() {
   el("crop-actions").hidden = true;
   el("crop").hidden = true;
   el("candidates").replaceChildren();
+  el("excluded-candidates").replaceChildren();
+  el("excluded-crops").hidden = true;
+  el("excluded-crops").open = false;
 }
 
 function showBox(box, description, selectedButton, {baseline, cut, magnify = false} = {}) {
@@ -199,23 +206,33 @@ function drawCrop() {
 
 function inspectGlyph(slot, candidate, button) {
   const word = page.extraction.words[candidate.word_id];
+  const selected = candidate.id === slot.selected;
+  const excluded = slot.excluded_candidates?.some((item) => item.id === candidate.id);
   let description = slot.character + " in “" + word.text + "”";
-  if (candidate.id === slot.selected) {
+  if (selected) {
     description += " · selected for export";
     if (candidate.review_reason) description += " · " + candidate.review_reason;
+  } else if (excluded) {
+    description += " · excluded crop";
   } else if (slot.alternates?.includes(candidate.id)) {
     description += " · distinct alternate";
   } else if (candidate.duplicate_of) {
-    const similar = slot.candidates.find((item) => item.id === candidate.duplicate_of);
+    const similar = [...slot.candidates, ...(slot.excluded_candidates || [])]
+      .find((item) => item.id === candidate.duplicate_of);
     const source = page.extraction.words[similar.word_id];
     description += " · similar shape to the crop in “" + source.text + "”";
   } else if (candidate.review_reason) {
     description += " · " + candidate.review_reason;
   }
+  for (const active of el("matches").querySelectorAll(
+    "#candidates [aria-pressed=true], #excluded-candidates [aria-pressed=true]"
+  )) active.setAttribute("aria-pressed", "false");
   showBox(candidate.box, description, button, {baseline: candidate.baseline, magnify: true});
   inspectedCrop = {character: slot.character, id: candidate.id};
-  el("crop-actions").hidden = candidate.id === slot.selected;
-  el("use-crop").disabled = savingCrop || compiling;
+  el("crop-actions").hidden = selected;
+  el("use-crop").hidden = el("exclude-crop").hidden = Boolean(excluded);
+  el("restore-crop").hidden = !excluded;
+  disableCropActions(savingCrop || compiling);
 }
 
 function showSourceView() {
@@ -267,6 +284,12 @@ function showLetterSlots({glyphs, words}, ready, focusCharacter) {
             Boolean(candidate.review_reason), (choice) => inspectGlyph(slot, candidate, choice));
         }
       }
+      for (const candidate of slot.excluded_candidates || []) {
+        const word = words[candidate.word_id];
+        token(el("excluded-candidates"), word.text + " · " + (word.id + 1), false,
+          (choice) => inspectGlyph(slot, candidate, choice));
+      }
+      el("excluded-crops").hidden = !el("excluded-candidates").childElementCount;
     });
     if (slot.character === focusCharacter) focusButton = slotButton;
   }
@@ -449,34 +472,39 @@ async function readProject() {
   }
 }
 
-async function saveCrop() {
+async function editCrop(method) {
   if (!inspectedCrop || !sourceAvailable || savingCrop || compiling) return;
   const {character, id} = inspectedCrop;
   const compileWasDisabled = el("compile").disabled;
   savingCrop = true;
-  el("use-crop").disabled = el("compile").disabled = true;
+  disableCropActions(true);
+  el("compile").disabled = true;
   el("sample").disabled = el("submit").disabled = el("remove").disabled = true;
   let changed = false;
   try {
-    const path = "/v1/projects/" + project + "/glyphs/" + character.codePointAt(0);
-    const reviewed = await request(path, {
-      method: "PATCH",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({candidate_id: id, revision}),
-    });
+    let path = "/v1/projects/" + project + "/glyphs/" + character.codePointAt(0);
+    const options = {method};
+    if (method === "PATCH") {
+      options.headers = {"Content-Type": "application/json"};
+      options.body = JSON.stringify({candidate_id: id, revision});
+    } else {
+      path += "/alternates/" + encodeURIComponent(id) + "?revision=" + revision;
+    }
+    const reviewed = await request(path, options);
     changed = reviewed.revision !== revision;
     revision = reviewed.revision;
     if (changed) clearFont();
     if (sourceAvailable) {
       page.extraction = reviewed;
       showLetterSlots(reviewed, reviewed.glyphs.some((slot) => slot.selected), character);
-      notice("Saved “" + character + "” for revision " + revision + ". Compile font to update the preview.");
+      const status = {PATCH: "Saved", DELETE: "Excluded", PUT: "Restored"}[method];
+      notice(status + " crop for “" + character + "” in revision " + revision + ". Compile font to update the preview.");
     }
   } catch (error) {
     notice(error.message, true);
   } finally {
     savingCrop = false;
-    el("use-crop").disabled = false;
+    disableCropActions(false);
     el("compile").disabled = !sourceAvailable || (!changed && compileWasDisabled);
     el("sample").disabled = el("submit").disabled = el("remove").disabled = false;
   }
@@ -517,14 +545,16 @@ el("upload").addEventListener("submit", (event) => { event.preventDefault(); sta
 el("sample").addEventListener("click", () => start(true));
 el("view").addEventListener("change", showSourceView);
 el("mask").addEventListener("load", drawCrop);
-el("use-crop").addEventListener("click", saveCrop);
+el("use-crop").addEventListener("click", () => editCrop("PATCH"));
+el("exclude-crop").addEventListener("click", () => editCrop("DELETE"));
+el("restore-crop").addEventListener("click", () => editCrop("PUT"));
 el("text").addEventListener("input", renderText);
 el("size").addEventListener("change", renderText);
 el("compile").addEventListener("click", async () => {
   if (compiling || savingCrop) return;
   compiling = true;
-  el("use-crop").disabled = el("compile").disabled = el("sample").disabled =
-    el("submit").disabled = el("remove").disabled = true;
+  disableCropActions(true);
+  el("compile").disabled = el("sample").disabled = el("submit").disabled = el("remove").disabled = true;
   try {
     const job = await request("/v1/projects/" + project + "/compile?revision=" + revision, {method: "POST"});
     await poll(job.status_url, "Compilation").then(showFont);
@@ -535,7 +565,7 @@ el("compile").addEventListener("click", async () => {
     el("compile").disabled = !sourceAvailable;
   } finally {
     compiling = false;
-    el("use-crop").disabled = false;
+    disableCropActions(false);
     el("sample").disabled = el("submit").disabled = el("remove").disabled = false;
   }
 });

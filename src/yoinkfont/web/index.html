@@ -78,7 +78,15 @@
           <p id="selection" class="help" aria-live="polite"></p>
           <div id="candidates" class="tokens" aria-label="Candidate occurrences"></div>
           <canvas id="crop" role="img" aria-label="Magnified ink crop" hidden></canvas>
-          <div class="actions" id="crop-actions" hidden><button id="use-crop" type="button">Use this crop</button></div>
+          <div class="actions" id="crop-actions" hidden>
+            <button id="use-crop" type="button">Use this crop</button>
+            <button id="exclude-crop" class="secondary" type="button">Exclude crop</button>
+            <button id="restore-crop" type="button" hidden>Restore crop</button>
+          </div>
+          <details id="excluded-crops" hidden>
+            <summary>Excluded crops</summary>
+            <div id="excluded-candidates" class="tokens" aria-label="Excluded occurrences"></div>
+          </details>
           <div id="warnings"></div>
         </details>
       </section>

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sqlite3
 from time import time
+from typing import Literal
 from uuid import uuid4
 
 
@@ -31,7 +32,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS projects (
                     id TEXT PRIMARY KEY, footers TEXT NOT NULL, sample INTEGER NOT NULL,
                     expires REAL NOT NULL, deleted_source INTEGER NOT NULL DEFAULT 0,
-                    revision INTEGER NOT NULL DEFAULT 0, selections TEXT NOT NULL DEFAULT '{}'
+                    revision INTEGER NOT NULL DEFAULT 0, selections TEXT NOT NULL DEFAULT '{}',
+                    exclusions TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
@@ -49,6 +51,7 @@ class Store:
             for table, column, definition in (
                 ("projects", "revision", "INTEGER NOT NULL DEFAULT 0"),
                 ("projects", "selections", "TEXT NOT NULL DEFAULT '{}'"),
+                ("projects", "exclusions", "TEXT NOT NULL DEFAULT '{}'"),
                 ("jobs", "revision", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
@@ -94,6 +97,7 @@ class Store:
                               (project_id, row["revision"])).fetchall()
         state = dict(row)
         del state["selections"]
+        del state["exclusions"]
         return {**state, "footers": json.loads(row["footers"]), "jobs": [dict(j) for j in jobs]}
 
     def job(self, job_id: str):
@@ -111,16 +115,17 @@ class Store:
     def glyphs(self, project: str) -> dict | None:
         with self.connect() as db:
             row = db.execute("""
-                SELECT projects.revision, projects.selections, jobs.result
+                SELECT projects.revision, projects.selections, projects.exclusions, jobs.result
                 FROM projects JOIN jobs ON jobs.project = projects.id
                 WHERE projects.id=? AND jobs.kind='extract' AND jobs.status='succeeded'
             """, (project,)).fetchone()
         if row is None:
             return None
-        return apply_selections(json.loads(row["result"])["extraction"],
-                                json.loads(row["selections"]), row["revision"])
+        return apply_review(json.loads(row["result"])["extraction"],
+                            json.loads(row["selections"]), json.loads(row["exclusions"]), row["revision"])
 
-    def select_candidate(self, project: str, character: str, candidate: str, revision: int) -> dict:
+    def edit_candidate(self, project: str, character: str, candidate: str, revision: int,
+                       operation: Literal["select", "exclude", "restore"]) -> dict:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             state = db.execute("SELECT * FROM projects WHERE id=?", (project,)).fetchone()
@@ -139,18 +144,39 @@ class Store:
             if slot is None or not any(item["id"] == candidate for item in slot["candidates"]):
                 raise KeyError("Choose a candidate from this letter slot.")
             selections = json.loads(state["selections"])
-            if candidate != selections.get(character, slot["selected"]):
-                if candidate == slot["selected"]:
-                    selections.pop(character, None)
+            exclusions = json.loads(state["exclusions"])
+            excluded = set(exclusions.get(character, []))
+            selected = selections.get(character, slot["selected"])
+            if operation == "select":
+                if candidate in excluded:
+                    raise ValueError("Restore this crop before selecting it.")
+                changed = candidate != selected
+                if changed:
+                    if candidate == slot["selected"]:
+                        selections.pop(character, None)
+                    else:
+                        selections[character] = candidate
+            else:
+                if operation == "exclude":
+                    if candidate == selected:
+                        raise ValueError("Select another crop before excluding this one.")
+                    changed = candidate not in excluded
+                    excluded.add(candidate)
                 else:
-                    selections[character] = candidate
+                    changed = candidate in excluded
+                    excluded.discard(candidate)
+                if excluded:
+                    exclusions[character] = sorted(excluded)
+                else:
+                    exclusions.pop(character, None)
+            if changed:
                 revision += 1
-                db.execute("UPDATE projects SET revision=?, selections=? WHERE id=?",
-                           (revision, json.dumps(selections), project))
+                db.execute("UPDATE projects SET revision=?, selections=?, exclusions=? WHERE id=?",
+                           (revision, json.dumps(selections), json.dumps(exclusions), project))
                 db.execute("UPDATE jobs SET status='failed', finished=?, error=? WHERE project=? "
                            "AND kind='compile' AND revision<? AND status IN ('queued','running')",
                            (time(), "Compilation was superseded by a newer edit.", project, revision))
-            return apply_selections(extraction, selections, revision)
+            return apply_review(extraction, selections, exclusions, revision)
 
     def queue_compile(self, project: str, revision: int | None = None) -> str:
         with self.connect() as db:
@@ -225,11 +251,17 @@ class Store:
                 db.execute("DELETE FROM projects WHERE id=?", (project,))
 
 
-def apply_selections(extraction: dict, selections: dict, revision: int) -> dict:
+def apply_review(extraction: dict, selections: dict, exclusions: dict, revision: int) -> dict:
     for slot in extraction["glyphs"]:
         slot["automatic_selected"] = slot["selected"]
-        if slot["character"] in selections:
-            slot["selected"] = selections[slot["character"]]
-            slot["alternates"] = [item for item in slot.get("alternates", []) if item != slot["selected"]]
+        character = slot["character"]
+        slot["selected"] = selections.get(character, slot["selected"])
+        excluded = set(exclusions.get(character, []))
+        if excluded:
+            slot["excluded_candidates"] = [item for item in slot["candidates"] if item["id"] in excluded]
+            slot["candidates"] = [item for item in slot["candidates"] if item["id"] not in excluded]
+        if character in selections or excluded:
+            slot["alternates"] = [item for item in slot.get("alternates", [])
+                                  if item != slot["selected"] and item not in excluded]
     extraction["revision"] = revision
     return extraction
