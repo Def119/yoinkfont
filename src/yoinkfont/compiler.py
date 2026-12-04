@@ -35,25 +35,32 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
                 break
     if not selected:
         raise ValueError("No usable letters are available to compile.")
-    heights = [item["box"][3] - item["box"][1] for char, item in selected.items()
-               if char in "aceimnorsuvwxz"]
+    crops = {}
+    with Image.open(BytesIO(mask_png)) as image:
+        for char, candidate in selected.items():
+            box = candidate["box"]
+            crop = image.crop(box).convert("L")
+            ink = ImageOps.invert(crop).getbbox()
+            if ink:
+                crops[char] = crop.crop(ink), candidate["baseline"] - box[1] - ink[1]
+    if not crops:
+        raise ValueError("The selected letters have no traceable outlines.")
+    heights = [crop.height for char, (crop, _) in crops.items() if char in "acemnorsuvwxz"]
     if not heights:
-        heights = [item["box"][3] - item["box"][1] for item in selected.values()]
+        heights = [crop.height for crop, _ in crops.values()]
     scale = 500 / median(heights)
     glyphs = {name: TTGlyphPen(None).glyph() for name in (".notdef", "space")}
     advances = {".notdef": (500, 0), "space": (275, 0)}
     mapping = {32: "space"}
-    with Image.open(BytesIO(mask_png)) as image:
-        for char, candidate in selected.items():
-            box = candidate["box"]
-            glyph = trace_glyph(image.crop(box), scale, candidate["baseline"] - box[1])
-            if glyph.numberOfContours == 0:
-                continue
-            glyph.recalcBounds(None)
-            name = f"uni{ord(char):04X}"
-            glyphs[name] = glyph
-            advances[name] = (max(1, glyph.xMax + 35), glyph.xMin)
-            mapping[ord(char)] = name
+    for char, (crop, baseline) in crops.items():
+        glyph = trace_glyph(crop, scale, baseline)
+        if glyph.numberOfContours == 0:
+            continue
+        glyph.recalcBounds(None)
+        name = f"uni{ord(char):04X}"
+        glyphs[name] = glyph
+        advances[name] = (max(1, glyph.xMax + 35), glyph.xMin)
+        mapping[ord(char)] = name
     if len(mapping) == 1:
         raise ValueError("The selected letters have no traceable outlines.")
     ascender = max(800, *(g.yMax for g in glyphs.values() if g.numberOfContours))

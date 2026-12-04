@@ -60,6 +60,20 @@ def find_character_spans(strip: np.ndarray) -> list[tuple[int, int]]:
     return merge_runs(spans, max(1, round(height * .035)))
 
 
+def place_glyph_baselines(glyphs: list[tuple[str, dict]]) -> None:
+    """Seat baseline letters and estimate a local guide for descending ink."""
+    resting_characters = "ABCDEFGHIKLMNOPRSTUVWXYZabcdehiklmnorstuvwxz"
+    anchors = [item["box"] for char, item in glyphs if char in resting_characters]
+    positions = [(left + right) / 2 for left, _, right, _ in anchors]
+    bottoms = [bottom for _, _, _, bottom in anchors]
+    for char, item in glyphs:
+        left, _, right, bottom = item["box"]
+        if char in resting_characters or char == ".":
+            item["baseline"] = bottom
+        elif anchors:
+            item["baseline"] = round(float(np.interp((left + right) / 2, positions, bottoms)))
+
+
 def extract_page(mask_png: bytes, text: str) -> dict:
     started = perf_counter()
     with Image.open(BytesIO(mask_png)) as page:
@@ -101,6 +115,7 @@ def extract_page(mask_png: bytes, text: str) -> dict:
                 detected.append((left, top, right, bottom, baseline, token,
                                  [(start - left, end - left) for start, end in parts]))
 
+    glyphs_by_line: dict[int, list[tuple[str, dict]]] = {}
     for index, (left, top, right, bottom, baseline, token, parts) in enumerate(detected):
         word = {"id": index, "box": [left, top, right, bottom], "text": None,
                 "status": "unmatched"}
@@ -117,14 +132,19 @@ def extract_page(mask_png: bytes, text: str) -> dict:
             word["status"] = "review"
             continue
         word["status"] = "proposed"
+        line_glyphs = glyphs_by_line.setdefault(top, [])
         for offset, (char, (x0, x1)) in enumerate(zip(token, parts)):
             yy = np.where(strip[:, x0:x1])[0]
-            slots[char].append({
+            item = {
                 "id": f"{index}-{offset}",
                 "box": [x0 + left, int(yy.min()) + top, x1 + left, int(yy.max()) + top + 1],
                 "baseline": baseline,
                 "word_id": index,
-            })
+            }
+            slots[char].append(item)
+            line_glyphs.append((char, item))
+    for line_glyphs in glyphs_by_line.values():
+        place_glyph_baselines(line_glyphs)
     warnings = []
     if skipped:
         warnings.append("Likely omitted prompt word: " + ", ".join(skipped) + ".")

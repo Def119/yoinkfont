@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 
 from yoinkfont.alignment import align_spans
 from yoinkfont.compiler import compile_font, reference_extraction, trace_glyph
-from yoinkfont.extract import extract_page, find_line_spans
+from yoinkfont.extract import extract_page, find_line_spans, place_glyph_baselines
 from yoinkfont.fixture import sample_page
 from yoinkfont.preprocess import ImageIssue, png, prepare_page
 from yoinkfont.prompts import PARAGRAPH, coverage, expected_text
@@ -133,6 +133,7 @@ def test_sample_alignment_and_font_formats(footers):
         assert ttf.getBestCmap() == woff2.getBestCmap()
         assert ttf["hmtx"].metrics == woff2["hmtx"].metrics
         assert ttf["glyf"][ttf.getBestCmap()[ord("g")]].yMin < 0
+        assert abs(ttf["glyf"][ttf.getBestCmap()[ord("T")]].yMin) < 50
         assert ttf["glyf"][ttf.getBestCmap()[ord("o")]].numberOfContours == 2
     assert reference["woff2"]
     assert set(report["characters"].values()) == {"extracted"}
@@ -146,6 +147,18 @@ def test_trace_preserves_hole_and_disconnected_ink():
     draw.rectangle((16, 1, 20, 5), fill=0)
     glyph = trace_glyph(mask, 20, 34)
     assert glyph.numberOfContours == 3
+
+
+def test_glyph_baselines_follow_local_ink_without_lifting_descenders():
+    glyphs = [
+        ("T", {"box": [0, 2, 10, 20], "baseline": 28}),
+        ("q", {"box": [20, 10, 30, 33], "baseline": 28}),
+        ("x", {"box": [40, 14, 50, 24], "baseline": 28}),
+        (".", {"box": [56, 19, 61, 23], "baseline": 28}),
+    ]
+    place_glyph_baselines(glyphs)
+
+    assert [item["baseline"] for _, item in glyphs] == [20, 22, 24, 23]
 
 
 def test_page_edges_and_specks_do_not_join_text_lines():
