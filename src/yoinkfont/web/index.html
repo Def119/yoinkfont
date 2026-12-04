@@ -80,6 +80,7 @@
           <canvas id="crop" role="img" aria-label="Magnified ink crop" hidden></canvas>
           <div class="actions" id="crop-actions" hidden>
             <button id="adjust-crop" class="secondary" type="button">Adjust crop</button>
+            <button id="adjust-metrics" class="secondary" type="button">Adjust metrics</button>
             <button id="use-crop" type="button">Use this crop</button>
             <button id="exclude-crop" class="secondary" type="button">Exclude crop</button>
             <button id="restore-crop" type="button" hidden>Restore crop</button>
@@ -98,6 +99,34 @@
                 <button id="save-bounds" type="submit" disabled>Save crop</button>
                 <button id="cancel-bounds" class="secondary" type="button">Cancel</button>
                 <button id="reset-bounds" class="secondary" type="button" hidden>Reset to original</button>
+              </div>
+            </fieldset>
+          </form>
+          <form id="metrics-editor" hidden>
+            <fieldset id="metric-fields" aria-describedby="metric-units">
+              <legend>Glyph metrics</legend>
+              <div class="metrics-layout">
+                <div class="metrics-preview">
+                  <canvas id="glyph-metrics-preview" width="384" height="240" role="img"
+                    aria-label="Live glyph preview with baseline and advance guides"></canvas>
+                  <p id="metrics-readout" class="help" role="status"></p>
+                </div>
+                <div>
+                  <p id="metric-units" class="help">Baseline and sidebearings use font units (1,000 per em). A positive baseline shift raises the glyph.</p>
+                  <div class="metric-inputs">
+                    <label>Baseline shift <input name="baseline_shift" type="number" min="-2000" max="2000" step="1" value="0" required></label>
+                    <label>Scale (%) <input name="scale_percent" type="number" min="25" max="300" step="1" value="100" required></label>
+                    <label>Left sidebearing <input name="left_spacing" type="number" min="-1000" max="1000" step="1" value="0" required></label>
+                    <label>Right sidebearing <input name="right_spacing" type="number" min="-1000" max="1000" step="1" value="0" required></label>
+                    <label>Rotation (° clockwise) <input name="clockwise_degrees" type="number" min="-180" max="180" step="1" value="0" required></label>
+                  </div>
+                  <p id="metrics-error" class="error" role="status" hidden></p>
+                  <div class="actions">
+                    <button id="save-metrics" type="submit">Save metrics</button>
+                    <button id="cancel-metrics" class="secondary" type="button">Cancel</button>
+                    <button id="reset-metrics" class="secondary" type="button" hidden>Reset metrics</button>
+                  </div>
+                </div>
               </div>
             </fieldset>
           </form>

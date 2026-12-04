@@ -1,15 +1,22 @@
+from copy import deepcopy
 from io import BytesIO
+from math import cos, radians, sin
 from statistics import median
 from time import perf_counter
 from xml.etree import ElementTree
 
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.cu2quPen import Cu2QuPen
+from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.svgLib import SVGPath
 from PIL import Image, ImageOps
 import vtracer
+
+
+DEFAULT_SIDEBEARING = 35
+UNITS_PER_EM = 1000
 
 
 def trace_glyph(crop: Image.Image, scale: float, baseline: int):
@@ -20,35 +27,105 @@ def trace_glyph(crop: Image.Image, scale: float, baseline: int):
     root = ElementTree.fromstring(svg)
     pen = TTGlyphPen(None)
     transformed = TransformPen(Cu2QuPen(pen, max_err=1.0),
-                               (scale, 0, 0, -scale, 35 - scale, (baseline + 1) * scale))
+                               (scale, 0, 0, -scale, DEFAULT_SIDEBEARING - scale, (baseline + 1) * scale))
     SVGPath.fromstring(ElementTree.tostring(root)).draw(transformed)
     return pen.glyph()
 
 
-def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sample"):
-    started = perf_counter()
+def adjust_glyph(glyph, metrics: dict[str, int], character: str) -> int:
+    coordinates = glyph.coordinates
+    left = glyph.xMin
+    scale = metrics.get("scale_percent", 100) / 100
+    angle = radians(-metrics.get("clockwise_degrees", 0))
+    c, s = scale * cos(angle), scale * sin(angle)
+    coordinates.translate((-left, 0))
+    coordinates.transform(((c, s), (-s, c)))
+    coordinates.toInt()
+    target_left = left + metrics.get("left_spacing", 0)
+    coordinates.translate((target_left - coordinates.calcBounds()[0], metrics.get("baseline_shift", 0)))
+    glyph.recalcBounds(None)
+    advance = glyph.xMax + DEFAULT_SIDEBEARING + metrics.get("right_spacing", 0)
+    if not (1 <= advance <= 65535 and
+            all(-32768 <= edge <= 32767 for edge in (glyph.xMin, glyph.yMin, glyph.xMax, glyph.yMax))):
+        raise ValueError(f"Adjust the metrics for “{character}” to fit the font's coordinate and advance ranges.")
+    return advance
+
+
+def selected_crops(extraction: dict) -> dict:
     selected = {}
     for slot in extraction["glyphs"]:
         for candidate in slot["candidates"]:
             if candidate["id"] == slot["selected"]:
                 selected[slot["character"]] = candidate
                 break
-    if not selected:
-        raise ValueError("No usable letters are available to compile.")
+    return selected
+
+
+def read_crops(mask_png: bytes, candidates: dict) -> dict:
     crops = {}
     with Image.open(BytesIO(mask_png)) as image:
-        for char, candidate in selected.items():
+        for char, candidate in candidates.items():
             box = candidate["box"]
             crop = image.crop(box).convert("L")
             ink = ImageOps.invert(crop).getbbox()
             if ink:
                 crops[char] = crop.crop(ink), candidate["baseline"] - box[1] - ink[1]
+    return crops
+
+
+def font_scale(crops: dict) -> float:
     if not crops:
         raise ValueError("The selected letters have no traceable outlines.")
     heights = [crop.height for char, (crop, _) in crops.items() if char in "acemnorsuvwxz"]
     if not heights:
         heights = [crop.height for crop, _ in crops.values()]
-    scale = 500 / median(heights)
+    return 500 / median(heights)
+
+
+def measure_glyph(glyph, metrics: dict[str, int], character: str) -> int:
+    glyph.recalcBounds(None)
+    return adjust_glyph(glyph, metrics, character) if metrics else max(1, glyph.xMax + DEFAULT_SIDEBEARING)
+
+
+def preview_glyph_metrics(mask_png: bytes, extraction: dict, character: str, candidate: dict,
+                          metrics: dict[str, int]) -> dict:
+    candidates = selected_crops(extraction)
+    candidates[character] = candidate
+    crops = read_crops(mask_png, candidates)
+    if character not in crops:
+        raise ValueError("The crop has no traceable ink.")
+    crop, baseline = crops[character]
+    original = trace_glyph(crop, font_scale(crops), baseline)
+    if original.numberOfContours == 0:
+        raise ValueError("The crop has no traceable outline.")
+
+    def outline(settings):
+        glyph = deepcopy(original)
+        advance = measure_glyph(glyph, settings, character)
+        pen = SVGPathPen(None)
+        glyph.draw(pen, None)
+        return {
+            "path": pen.getCommands(),
+            "bounds": [glyph.xMin, glyph.yMin, glyph.xMax, glyph.yMax],
+            "advance": advance,
+        }
+
+    saved = candidate.get("metrics", {})
+    draft = outline(metrics)
+    try:
+        reference = outline(saved) if saved != metrics else draft
+    except ValueError:
+        reference = None
+    return {"saved": reference, "draft": draft}
+
+
+def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sample"):
+    started = perf_counter()
+    selected = selected_crops(extraction)
+    if not selected:
+        raise ValueError("No usable letters are available to compile.")
+    crops = read_crops(mask_png, selected)
+    scale = font_scale(crops)
     glyphs = {name: TTGlyphPen(None).glyph() for name in (".notdef", "space")}
     advances = {".notdef": (500, 0), "space": (275, 0)}
     mapping = {32: "space"}
@@ -56,16 +133,16 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
         glyph = trace_glyph(crop, scale, baseline)
         if glyph.numberOfContours == 0:
             continue
-        glyph.recalcBounds(None)
         name = f"uni{ord(char):04X}"
+        advance = measure_glyph(glyph, selected[char].get("metrics", {}), char)
         glyphs[name] = glyph
-        advances[name] = (max(1, glyph.xMax + 35), glyph.xMin)
+        advances[name] = (advance, glyph.xMin)
         mapping[ord(char)] = name
     if len(mapping) == 1:
         raise ValueError("The selected letters have no traceable outlines.")
     ascender = max(800, *(g.yMax for g in glyphs.values() if g.numberOfContours))
     descender = min(-250, *(g.yMin for g in glyphs.values() if g.numberOfContours))
-    builder = FontBuilder(1000, isTTF=True)
+    builder = FontBuilder(UNITS_PER_EM, isTTF=True)
     builder.setupGlyphOrder(list(glyphs))
     builder.setupCharacterMap(mapping)
     builder.setupGlyf(glyphs)

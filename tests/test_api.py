@@ -1,7 +1,10 @@
 from io import BytesIO
 import json
+from math import cos, radians, sin
 
+import pytest
 from fastapi.testclient import TestClient
+from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw
 
@@ -318,3 +321,112 @@ def test_recrop_seats_letter_after_removing_baseline_speck(tmp_path):
         })
         assert response.status_code == 200
         assert slot(response.json(), "q")["candidates"][0]["baseline"] == q["baseline"]
+
+
+def test_adjust_glyph_metrics_preserves_revision_and_exports_geometry(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        image = client.get("/v1/sample").content
+        upload = client.post("/v1/projects", files={"image": ("page.png", image, "image/png")}).json()
+        assert run_next(store)
+        project = upload["project_id"]
+        base = "/v1/projects/" + project
+        metrics_url = base + "/glyphs/120/metrics"
+        original = client.get(base + "/glyphs").json()
+        slot = next(item for item in original["glyphs"] if item["character"] == "x")
+        selected = slot["selected"]
+
+        def adjust(revision, metrics):
+            return client.patch(metrics_url, json={
+                "revision": revision, "candidate_id": selected, "metrics": metrics,
+            })
+
+        def preview(revision, metrics):
+            return client.post(metrics_url + "/preview", json={
+                "revision": revision, "candidate_id": selected, "metrics": metrics,
+            })
+
+        def compile_revision(revision):
+            job = client.post(base + f"/compile?revision={revision}")
+            assert job.status_code == 202
+            assert run_next(store)
+            assert client.get(job.json()["status_url"]).json()["status"] == "succeeded"
+
+        def outline(character, extension, revision):
+            data = client.get(base + f"/assets/{extension}?revision={revision}").content
+            with TTFont(BytesIO(data)) as font:
+                name = font.getBestCmap()[ord(character)]
+                table = font["glyf"]
+                glyph = table[name]
+                return list(glyph.getCoordinates(table)[0]), font["hmtx"][name], glyph.xMax
+
+        compile_revision(0)
+        before = outline("x", "ttf", 0)
+        assert adjust(0, {"scale_percent": 0}).status_code == 422
+        offsets = {"baseline_shift": 80, "left_spacing": 20, "right_spacing": 30}
+        jobs = client.get(base).json()["jobs"]
+        result = preview(0, offsets)
+        assert result.status_code == 200, result.text
+        reference, draft = result.json()["saved"], result.json()["draft"]
+        assert draft["bounds"] == [edge + offset for edge, offset in zip(
+            reference["bounds"], (20, 80, 20, 80), strict=True
+        )]
+        assert draft["advance"] == reference["advance"] + 50
+        assert draft["path"] != reference["path"]
+        assert client.get(base + "/glyphs").json() == original
+        assert client.get(base).json()["jobs"] == jobs
+
+        saved = adjust(0, offsets).json()
+        assert saved["revision"] == 1
+        assert Store(tmp_path).glyphs(project) == saved
+        assert adjust(0, None).status_code == 409
+        assert preview(0, offsets).status_code == 409
+        automatic = client.get(upload["status_url"]).json()["result"]["extraction"]
+        automatic_x = next(item for item in automatic["glyphs"] if item["character"] == "x")
+        assert automatic_x["selected"] == selected
+        assert all("metrics" not in crop for crop in automatic_x["candidates"])
+        compile_revision(1)
+        moved = outline("x", "ttf", 1)
+        assert moved[0] == [(x + 20, y + 80) for x, y in before[0]]
+        assert moved[1] == (before[1][0] + 50, before[1][1] + 20)
+        assert moved == outline("x", "woff2", 1)
+
+        metrics = {**offsets, "scale_percent": 125, "clockwise_degrees": 20}
+        combined_preview = preview(1, metrics).json()
+        assert combined_preview["saved"] == draft
+        saved = adjust(1, metrics).json()
+        assert saved["revision"] == 2
+        assert adjust(2, metrics).json() == saved
+        compile_revision(2)
+        shaped = outline("x", "ttf", 2)
+        assert shaped == outline("x", "woff2", 2)
+        for extension in ("ttf", "woff2"):
+            data = client.get(base + f"/assets/{extension}?revision=2").content
+            with TTFont(BytesIO(data)) as font:
+                name = font.getBestCmap()[ord("x")]
+                table = font["glyf"]
+                glyph = table[name]
+                pen = SVGPathPen(None)
+                glyph.draw(pen, table)
+                assert combined_preview["draft"] == {
+                    "path": pen.getCommands(),
+                    "bounds": [glyph.xMin, glyph.yMin, glyph.xMax, glyph.yMax],
+                    "advance": font["hmtx"][name][0],
+                }
+        assert shaped[1][1] == before[1][1] + 20
+        assert shaped[1][0] - shaped[2] == 65
+        c, s = cos(radians(20)), sin(radians(20))
+        expected = []
+        for x, y in before[0]:
+            x -= before[1][1]
+            expected.append((1.25 * (c * x + s * y), 1.25 * (-s * x + c * y) + 80))
+        left = min(x for x, _ in expected)
+        assert len(shaped[0]) == len(expected)
+        for (x, y), (expected_x, expected_y) in zip(shaped[0], expected, strict=True):
+            assert x == pytest.approx(expected_x - left + moved[1][1], abs=1)
+            assert y == pytest.approx(expected_y, abs=.5)
+        assert outline("q", "ttf", 0) == outline("q", "ttf", 2)
+
+        assert adjust(2, None).json()["revision"] == 3
+        compile_revision(3)
+        assert outline("x", "ttf", 3) == before

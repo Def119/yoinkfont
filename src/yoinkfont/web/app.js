@@ -1,3 +1,5 @@
+import {drawMetricsPreview} from "./metrics-preview.js";
+
 const el = (id) => document.getElementById(id);
 let prompt;
 let project;
@@ -11,11 +13,13 @@ let revision = 0;
 let inspectedCrop;
 let savingCrop = false;
 let compiling = false;
+let metricsPreviewTimer;
+let metricsPreviewRequest;
 const cropEdges = ["crop-left", "crop-top", "crop-right", "crop-bottom"];
 
 function disableCropActions(disabled) {
   for (const button of el("crop-actions").querySelectorAll("button")) button.disabled = disabled;
-  el("crop-fields").disabled = disabled;
+  el("crop-fields").disabled = el("metric-fields").disabled = disabled;
 }
 
 function notice(message, error = false) {
@@ -126,6 +130,7 @@ function showSourceRetention(state) {
 }
 
 function hideSelection() {
+  cancelMetricsPreview();
   for (const name of ["source", "mask"]) {
     el(name + "-box").hidden = el(name + "-baseline").hidden = el(name + "-cut").hidden = true;
   }
@@ -134,7 +139,7 @@ function hideSelection() {
   }
   cropPreview = null;
   inspectedCrop = null;
-  el("crop-actions").hidden = el("crop-editor").hidden = true;
+  el("crop-actions").hidden = el("crop-editor").hidden = el("metrics-editor").hidden = true;
   el("crop").hidden = true;
   el("candidates").replaceChildren();
   el("excluded-candidates").replaceChildren();
@@ -176,7 +181,7 @@ function drawCrop() {
   const mask = el("mask");
   const canvas = el("crop");
   canvas.hidden = true;
-  if (!cropPreview || !mask.complete || !mask.naturalWidth) return;
+  if (!cropPreview || !mask.complete || !mask.naturalWidth || !el("metrics-editor").hidden) return;
   const {box, cut} = cropPreview;
   const [x, y, right, bottom] = box;
   const w = right - x;
@@ -207,6 +212,7 @@ function drawCrop() {
 }
 
 function inspectGlyph(slot, candidate, button) {
+  cancelMetricsPreview();
   const word = page.extraction.words[candidate.word_id];
   const selected = candidate.id === slot.selected;
   const excluded = slot.excluded_candidates?.some((item) => item.id === candidate.id);
@@ -227,14 +233,15 @@ function inspectGlyph(slot, candidate, button) {
     description += " · " + candidate.review_reason;
   }
   if (candidate.automatic_box) description += " · adjusted crop";
+  if (candidate.metrics) description += " · adjusted metrics";
   for (const active of el("matches").querySelectorAll(
     "#candidates [aria-pressed=true], #excluded-candidates [aria-pressed=true]"
   )) active.setAttribute("aria-pressed", "false");
-  el("crop-editor").hidden = true;
+  el("crop-editor").hidden = el("metrics-editor").hidden = true;
   showBox(candidate.box, description, button, {baseline: candidate.baseline, magnify: true});
   inspectedCrop = {slot, candidate, button, description};
   el("crop-actions").hidden = false;
-  el("adjust-crop").hidden = Boolean(excluded);
+  el("adjust-crop").hidden = el("adjust-metrics").hidden = Boolean(excluded);
   el("use-crop").hidden = el("exclude-crop").hidden = selected || Boolean(excluded);
   el("restore-crop").hidden = !excluded;
   disableCropActions(savingCrop || compiling);
@@ -514,12 +521,80 @@ function prepareCropEditor() {
   el("crop-left").focus({preventScroll: true});
 }
 
-async function editCrop(method, box) {
+function prepareMetricsEditor() {
+  if (!inspectedCrop || savingCrop || compiling) return;
+  const metrics = inspectedCrop.candidate.metrics || {};
+  const fields = el("metric-fields").querySelectorAll("input");
+  for (const field of fields) field.value = metrics[field.name] ?? field.defaultValue;
+  el("crop-actions").hidden = el("crop").hidden = true;
+  el("metrics-editor").hidden = false;
+  el("reset-metrics").hidden = !inspectedCrop.candidate.metrics;
+  const canvas = el("glyph-metrics-preview");
+  canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  scheduleMetricsPreview(0);
+  fields[0].focus({preventScroll: true});
+}
+
+function readMetrics() {
+  const fields = [...el("metric-fields").querySelectorAll("input")];
+  if (fields.some((input) => !input.validity.valid)) return null;
+  return Object.fromEntries(fields.map((input) => [input.name, input.valueAsNumber]));
+}
+
+function metricsError(message) {
+  el("metrics-error").textContent = message;
+  el("metrics-error").hidden = !message;
+}
+
+function cancelMetricsPreview() {
+  clearTimeout(metricsPreviewTimer);
+  metricsPreviewRequest?.abort();
+}
+
+function scheduleMetricsPreview(delay = 110) {
+  if (!inspectedCrop || el("metrics-editor").hidden || savingCrop) return;
+  cancelMetricsPreview();
+  const metrics = readMetrics();
+  const readout = el("metrics-readout");
+  el("save-metrics").disabled = true;
+  metricsError("");
+  if (!metrics) {
+    readout.textContent = "Enter valid values to update the preview.";
+    return;
+  }
+  const {slot, candidate} = inspectedCrop;
+  const path = "/v1/projects/" + project + "/glyphs/" + slot.character.codePointAt(0) + "/metrics/preview";
+  const body = JSON.stringify({candidate_id: candidate.id, revision, metrics});
+  const controller = new AbortController();
+  metricsPreviewRequest = controller;
+  readout.textContent = "Updating preview…";
+  metricsPreviewTimer = setTimeout(async () => {
+    try {
+      const preview = await request(path, {
+        method: "POST", headers: {"Content-Type": "application/json"}, body, signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      drawMetricsPreview(el("glyph-metrics-preview"), preview);
+      const {draft, saved} = preview;
+      readout.textContent = "Left " + draft.bounds[0] + " · Right " + (draft.advance - draft.bounds[2]) +
+        " · Advance " + draft.advance + (saved && saved.path !== draft.path ? " · Saved outline in gray" : "");
+      el("save-metrics").disabled = false;
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      readout.textContent = "Preview unavailable for these values.";
+      metricsError(error.message);
+    }
+  }, delay);
+}
+
+async function editCandidate(method, {box, metrics} = {}) {
   if (!inspectedCrop || !sourceAvailable || savingCrop || compiling) return;
   const {slot, candidate} = inspectedCrop;
   const {character} = slot;
   const {id} = candidate;
   const recrop = box !== undefined;
+  const adjustMetrics = metrics !== undefined;
+  if (adjustMetrics) cancelMetricsPreview();
   const compileWasDisabled = el("compile").disabled;
   savingCrop = true;
   disableCropActions(true);
@@ -531,8 +606,15 @@ async function editCrop(method, box) {
     const options = {method};
     if (method === "PATCH") {
       options.headers = {"Content-Type": "application/json"};
-      if (recrop) path += "/crop";
-      options.body = JSON.stringify({candidate_id: id, revision, ...(recrop ? {box} : {})});
+      const body = {candidate_id: id, revision};
+      if (recrop) {
+        path += "/crop";
+        body.box = box;
+      } else if (adjustMetrics) {
+        path += "/metrics";
+        body.metrics = metrics;
+      }
+      options.body = JSON.stringify(body);
     } else {
       path += "/alternates/" + encodeURIComponent(id) + "?revision=" + revision;
     }
@@ -542,13 +624,18 @@ async function editCrop(method, box) {
     if (changed) clearFont();
     if (sourceAvailable) {
       page.extraction = reviewed;
-      showLetterSlots(reviewed, reviewed.glyphs.some((slot) => slot.selected), character, recrop ? id : undefined);
+      showLetterSlots(reviewed, reviewed.glyphs.some((slot) => slot.selected), character,
+        recrop || adjustMetrics ? id : undefined);
       const status = {PATCH: "Saved", DELETE: "Excluded", PUT: "Restored"}[method];
-      notice(status + " crop for “" + character + "” in revision " + revision + ". Compile font to update the preview.");
+      const edit = adjustMetrics ? " metrics" : " crop";
+      notice(status + edit + " for “" + character + "” in revision " + revision + ". Compile font to update the preview.");
     }
   } catch (error) {
     notice(error.message, true);
     if (recrop && !el("crop-editor").hidden) cropError(error.message);
+    if (adjustMetrics && !el("metrics-editor").hidden) {
+      metricsError(error.message);
+    }
   } finally {
     savingCrop = false;
     disableCropActions(false);
@@ -597,17 +684,30 @@ el("crop-editor").addEventListener("input", updateCropPreview);
 el("crop-editor").addEventListener("submit", (event) => {
   event.preventDefault();
   const draft = updateCropPreview();
-  if (draft) editCrop("PATCH", draft);
+  if (draft) editCandidate("PATCH", {box: draft});
 });
 el("cancel-bounds").addEventListener("click", () => {
   const {slot, candidate, button} = inspectedCrop;
   inspectGlyph(slot, candidate, button);
   el("adjust-crop").focus({preventScroll: true});
 });
-el("reset-bounds").addEventListener("click", () => editCrop("PATCH", null));
-el("use-crop").addEventListener("click", () => editCrop("PATCH"));
-el("exclude-crop").addEventListener("click", () => editCrop("DELETE"));
-el("restore-crop").addEventListener("click", () => editCrop("PUT"));
+el("reset-bounds").addEventListener("click", () => editCandidate("PATCH", {box: null}));
+el("adjust-metrics").addEventListener("click", prepareMetricsEditor);
+el("metrics-editor").addEventListener("input", () => scheduleMetricsPreview());
+el("metrics-editor").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const metrics = readMetrics();
+  if (metrics && !el("save-metrics").disabled) editCandidate("PATCH", {metrics});
+});
+el("cancel-metrics").addEventListener("click", () => {
+  const {slot, candidate, button} = inspectedCrop;
+  inspectGlyph(slot, candidate, button);
+  el("adjust-metrics").focus({preventScroll: true});
+});
+el("reset-metrics").addEventListener("click", () => editCandidate("PATCH", {metrics: null}));
+el("use-crop").addEventListener("click", () => editCandidate("PATCH"));
+el("exclude-crop").addEventListener("click", () => editCandidate("DELETE"));
+el("restore-crop").addEventListener("click", () => editCandidate("PUT"));
 el("text").addEventListener("input", renderText);
 el("size").addEventListener("change", renderText);
 el("compile").addEventListener("click", async () => {

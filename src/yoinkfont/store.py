@@ -45,7 +45,8 @@ class Store:
                     id TEXT PRIMARY KEY, footers TEXT NOT NULL, sample INTEGER NOT NULL,
                     expires REAL NOT NULL, deleted_source INTEGER NOT NULL DEFAULT 0,
                     revision INTEGER NOT NULL DEFAULT 0, selections TEXT NOT NULL DEFAULT '{}',
-                    exclusions TEXT NOT NULL DEFAULT '{}', crop_boxes TEXT NOT NULL DEFAULT '{}'
+                    exclusions TEXT NOT NULL DEFAULT '{}', crop_boxes TEXT NOT NULL DEFAULT '{}',
+                    glyph_metrics TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
@@ -65,6 +66,7 @@ class Store:
                 ("projects", "selections", "TEXT NOT NULL DEFAULT '{}'"),
                 ("projects", "exclusions", "TEXT NOT NULL DEFAULT '{}'"),
                 ("projects", "crop_boxes", "TEXT NOT NULL DEFAULT '{}'"),
+                ("projects", "glyph_metrics", "TEXT NOT NULL DEFAULT '{}'"),
                 ("jobs", "revision", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
@@ -112,6 +114,7 @@ class Store:
         del state["selections"]
         del state["exclusions"]
         del state["crop_boxes"]
+        del state["glyph_metrics"]
         return {**state, "footers": json.loads(row["footers"]), "jobs": [dict(j) for j in jobs]}
 
     def job(self, job_id: str):
@@ -129,7 +132,8 @@ class Store:
     def glyphs(self, project: str) -> dict | None:
         with self.connect() as db:
             row = db.execute("""
-                SELECT projects.revision, projects.selections, projects.exclusions, projects.crop_boxes, jobs.result
+                SELECT projects.revision, projects.selections, projects.exclusions, projects.crop_boxes,
+                       projects.glyph_metrics, jobs.result
                 FROM projects JOIN jobs ON jobs.project = projects.id
                 WHERE projects.id=? AND jobs.kind='extract' AND jobs.status='succeeded'
             """, (project,)).fetchone()
@@ -137,11 +141,11 @@ class Store:
             return None
         return apply_review(json.loads(row["result"])["extraction"],
                             json.loads(row["selections"]), json.loads(row["exclusions"]),
-                            json.loads(row["crop_boxes"]), row["revision"])
+                            json.loads(row["crop_boxes"]), json.loads(row["glyph_metrics"]), row["revision"])
 
     def edit_candidate(self, project: str, character: str, candidate: str, revision: int,
-                       operation: Literal["select", "exclude", "restore", "recrop"],
-                       box: CropBox | None = None) -> dict:
+                       operation: Literal["select", "exclude", "restore", "recrop", "metrics"],
+                       box: CropBox | None = None, metrics: dict[str, int] | None = None) -> dict:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             state = db.execute("SELECT * FROM projects WHERE id=?", (project,)).fetchone()
@@ -163,6 +167,7 @@ class Store:
             selections = json.loads(state["selections"])
             exclusions = json.loads(state["exclusions"])
             crop_boxes = json.loads(state["crop_boxes"])
+            glyph_metrics = json.loads(state["glyph_metrics"])
             excluded = set(exclusions.get(character, []))
             selected = selections.get(character, slot["selected"])
             if operation == "select":
@@ -194,6 +199,15 @@ class Store:
                     baseline = ink_bottom if rests_on_baseline(character) else original["baseline"]
                     crop_boxes[candidate] = {"box": adjusted, "baseline": baseline}
                     changed = True
+            elif operation == "metrics":
+                if candidate in excluded:
+                    raise ValueError("Restore this crop before adjusting its metrics.")
+                adjustment = metrics or {}
+                changed = adjustment != glyph_metrics.get(candidate, {})
+                if adjustment:
+                    glyph_metrics[candidate] = adjustment
+                else:
+                    glyph_metrics.pop(candidate, None)
             else:
                 if operation == "exclude":
                     if candidate == selected:
@@ -209,12 +223,14 @@ class Store:
                     exclusions.pop(character, None)
             if changed:
                 revision += 1
-                db.execute("UPDATE projects SET revision=?, selections=?, exclusions=?, crop_boxes=? WHERE id=?",
-                           (revision, json.dumps(selections), json.dumps(exclusions), json.dumps(crop_boxes), project))
+                db.execute("UPDATE projects SET revision=?, selections=?, exclusions=?, crop_boxes=?, "
+                           "glyph_metrics=? WHERE id=?",
+                           (revision, json.dumps(selections), json.dumps(exclusions), json.dumps(crop_boxes),
+                            json.dumps(glyph_metrics), project))
                 db.execute("UPDATE jobs SET status='failed', finished=?, error=? WHERE project=? "
                            "AND kind='compile' AND revision<? AND status IN ('queued','running')",
                            (time(), "Compilation was superseded by a newer edit.", project, revision))
-            return apply_review(extraction, selections, exclusions, crop_boxes, revision)
+            return apply_review(extraction, selections, exclusions, crop_boxes, glyph_metrics, revision)
 
     def queue_compile(self, project: str, revision: int | None = None) -> str:
         with self.connect() as db:
@@ -300,13 +316,16 @@ def crop_ink_bottom(mask: bytes, box: CropBox) -> int:
         return top + ink[3]
 
 
-def apply_review(extraction: dict, selections: dict, exclusions: dict, crop_boxes: dict, revision: int) -> dict:
+def apply_review(extraction: dict, selections: dict, exclusions: dict, crop_boxes: dict,
+                 glyph_metrics: dict, revision: int) -> dict:
     for slot in extraction["glyphs"]:
         slot["automatic_selected"] = slot["selected"]
         character = slot["character"]
         slot["selected"] = selections.get(character, slot["selected"])
         excluded = set(exclusions.get(character, []))
         for candidate in slot["candidates"]:
+            if candidate["id"] in glyph_metrics:
+                candidate["metrics"] = glyph_metrics[candidate["id"]]
             crop = crop_boxes.get(candidate["id"])
             if crop is not None:
                 candidate["automatic_box"] = candidate["box"]

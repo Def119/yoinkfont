@@ -6,9 +6,10 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .compiler import preview_glyph_metrics
 from .fixture import sample_page
 from .preprocess import MAX_BYTES
 from .prompts import PROMPT_ID, expected_text, manifest
@@ -22,6 +23,20 @@ class CandidateSelection(BaseModel):
 
 class CandidateCrop(CandidateSelection):
     box: tuple[StrictInt, StrictInt, StrictInt, StrictInt] | None
+
+
+class GlyphMetrics(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    baseline_shift: Annotated[StrictInt, Field(ge=-2000, le=2000)] = 0
+    scale_percent: Annotated[StrictInt, Field(ge=25, le=300)] = 100
+    clockwise_degrees: Annotated[StrictInt, Field(ge=-180, le=180)] = 0
+    left_spacing: Annotated[StrictInt, Field(ge=-1000, le=1000)] = 0
+    right_spacing: Annotated[StrictInt, Field(ge=-1000, le=1000)] = 0
+
+
+class CandidateMetrics(CandidateSelection):
+    metrics: GlyphMetrics | None
 
 
 def create_app(store: Store | None = None) -> FastAPI:
@@ -94,11 +109,12 @@ def create_app(store: Store | None = None) -> FastAPI:
         return result
 
     def edit_glyph(project_id: str, codepoint: int, candidate_id: str, revision: int,
-                   operation: Literal["select", "exclude", "restore", "recrop"], box: CropBox | None = None):
+                   operation: Literal["select", "exclude", "restore", "recrop", "metrics"],
+                   box: CropBox | None = None, metrics: dict[str, int] | None = None):
         if not 0 <= codepoint <= 0x10FFFF:
             raise HTTPException(422, "Use the letter's Unicode code point.")
         try:
-            return database.edit_candidate(project_id, chr(codepoint), candidate_id, revision, operation, box)
+            return database.edit_candidate(project_id, chr(codepoint), candidate_id, revision, operation, box, metrics)
         except KeyError as exc:
             raise HTTPException(422, exc.args[0]) from exc
         except LookupError as exc:
@@ -117,6 +133,36 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.patch("/v1/projects/{project_id}/glyphs/{codepoint}/crop")
     def recrop_glyph(project_id: str, codepoint: int, crop: CandidateCrop):
         return edit_glyph(project_id, codepoint, crop.candidate_id, crop.revision, "recrop", crop.box)
+
+    @app.patch("/v1/projects/{project_id}/glyphs/{codepoint}/metrics")
+    def adjust_glyph(project_id: str, codepoint: int, adjustment: CandidateMetrics):
+        metrics = adjustment.metrics.model_dump(exclude_defaults=True) if adjustment.metrics is not None else None
+        return edit_glyph(project_id, codepoint, adjustment.candidate_id, adjustment.revision,
+                          "metrics", metrics=metrics)
+
+    @app.post("/v1/projects/{project_id}/glyphs/{codepoint}/metrics/preview")
+    def preview_metrics(project_id: str, codepoint: int, adjustment: CandidateMetrics):
+        project = lookup_project(database, project_id)
+        if project["deleted_source"] or project["expires"] <= time():
+            raise HTTPException(410, "The source photo has expired or was removed.")
+        reviewed = database.glyphs(project_id)
+        if reviewed is None:
+            raise HTTPException(409, "The extraction is not ready.")
+        if adjustment.revision != reviewed["revision"]:
+            raise HTTPException(409, "This project has a newer edit. Reload to preview its metrics.")
+        slot = next((item for item in reviewed["glyphs"] if ord(item["character"]) == codepoint), None)
+        candidate = next((item for item in slot["candidates"] if item["id"] == adjustment.candidate_id),
+                         None) if slot else None
+        if candidate is None:
+            raise HTTPException(422, "Choose an available crop from this letter slot.")
+        mask = database.asset(project_id, "mask")
+        if mask is None:
+            raise HTTPException(410, "The ink mask is no longer available.")
+        metrics = adjustment.metrics.model_dump(exclude_defaults=True) if adjustment.metrics is not None else {}
+        try:
+            return preview_glyph_metrics(mask, reviewed, slot["character"], candidate, metrics)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @app.delete("/v1/projects/{project_id}/glyphs/{codepoint}/alternates/{candidate_id}")
     def exclude_glyph_candidate(project_id: str, codepoint: int, candidate_id: str,
