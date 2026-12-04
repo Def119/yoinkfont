@@ -11,9 +11,11 @@ let revision = 0;
 let inspectedCrop;
 let savingCrop = false;
 let compiling = false;
+const cropEdges = ["crop-left", "crop-top", "crop-right", "crop-bottom"];
 
 function disableCropActions(disabled) {
   for (const button of el("crop-actions").querySelectorAll("button")) button.disabled = disabled;
+  el("crop-fields").disabled = disabled;
 }
 
 function notice(message, error = false) {
@@ -132,7 +134,7 @@ function hideSelection() {
   }
   cropPreview = null;
   inspectedCrop = null;
-  el("crop-actions").hidden = true;
+  el("crop-actions").hidden = el("crop-editor").hidden = true;
   el("crop").hidden = true;
   el("candidates").replaceChildren();
   el("excluded-candidates").replaceChildren();
@@ -224,13 +226,16 @@ function inspectGlyph(slot, candidate, button) {
   } else if (candidate.review_reason) {
     description += " · " + candidate.review_reason;
   }
+  if (candidate.automatic_box) description += " · adjusted crop";
   for (const active of el("matches").querySelectorAll(
     "#candidates [aria-pressed=true], #excluded-candidates [aria-pressed=true]"
   )) active.setAttribute("aria-pressed", "false");
+  el("crop-editor").hidden = true;
   showBox(candidate.box, description, button, {baseline: candidate.baseline, magnify: true});
-  inspectedCrop = {character: slot.character, id: candidate.id};
-  el("crop-actions").hidden = selected;
-  el("use-crop").hidden = el("exclude-crop").hidden = Boolean(excluded);
+  inspectedCrop = {slot, candidate, button, description};
+  el("crop-actions").hidden = false;
+  el("adjust-crop").hidden = Boolean(excluded);
+  el("use-crop").hidden = el("exclude-crop").hidden = selected || Boolean(excluded);
   el("restore-crop").hidden = !excluded;
   disableCropActions(savingCrop || compiling);
 }
@@ -255,7 +260,7 @@ function token(parent, label, warning, action) {
   return button;
 }
 
-function showLetterSlots({glyphs, words}, ready, focusCharacter) {
+function showLetterSlots({glyphs, words}, ready, focusCharacter, focusCandidate) {
   const review = el("review-slots");
   const other = el("other-slots");
   review.replaceChildren();
@@ -280,8 +285,9 @@ function showLetterSlots({glyphs, words}, ready, focusCharacter) {
           if (candidate.id === slot.automatic_selected && slot.selected !== candidate.id) {
             detail += " · automatic crop";
           }
-          token(el("candidates"), word.text + " · " + (word.id + 1) + detail,
+          const choice = token(el("candidates"), word.text + " · " + (word.id + 1) + detail,
             Boolean(candidate.review_reason), (choice) => inspectGlyph(slot, candidate, choice));
+          if (slot.character === focusCharacter && candidate.id === focusCandidate) choice.click();
         }
       }
       for (const candidate of slot.excluded_candidates || []) {
@@ -472,9 +478,48 @@ async function readProject() {
   }
 }
 
-async function editCrop(method) {
+function cropError(message) {
+  el("crop-error").textContent = message;
+  el("crop-error").hidden = !message;
+}
+
+function updateCropPreview() {
+  if (!inspectedCrop || el("crop-editor").hidden) return null;
+  const {candidate, button, description} = inspectedCrop;
+  const draft = cropEdges.map((id) => el(id).valueAsNumber);
+  const [left, top, right, bottom] = draft;
+  const valid = draft.every(Number.isInteger) &&
+    0 <= left && left < right && right <= page.width &&
+    0 <= top && top < bottom && bottom <= page.height;
+  const changed = valid && (candidate.crop_baseline_pending ||
+    draft.some((edge, index) => edge !== candidate.box[index]));
+  cropError(valid ? "" : "Place all four crop edges inside the page.");
+  el("save-bounds").disabled = !changed;
+  showBox(valid ? draft : candidate.box, description + (changed ? " · crop preview" : ""), button,
+    {baseline: candidate.baseline, magnify: true});
+  return changed ? draft : null;
+}
+
+function prepareCropEditor() {
+  if (!inspectedCrop || savingCrop || compiling) return;
+  const {candidate} = inspectedCrop;
+  for (const [index, id] of cropEdges.entries()) {
+    el(id).value = candidate.box[index];
+    el(id).max = index % 2 === 0 ? page.width : page.height;
+  }
+  el("crop-actions").hidden = true;
+  el("crop-editor").hidden = false;
+  el("reset-bounds").hidden = !candidate.automatic_box;
+  updateCropPreview();
+  el("crop-left").focus({preventScroll: true});
+}
+
+async function editCrop(method, box) {
   if (!inspectedCrop || !sourceAvailable || savingCrop || compiling) return;
-  const {character, id} = inspectedCrop;
+  const {slot, candidate} = inspectedCrop;
+  const {character} = slot;
+  const {id} = candidate;
+  const recrop = box !== undefined;
   const compileWasDisabled = el("compile").disabled;
   savingCrop = true;
   disableCropActions(true);
@@ -486,7 +531,8 @@ async function editCrop(method) {
     const options = {method};
     if (method === "PATCH") {
       options.headers = {"Content-Type": "application/json"};
-      options.body = JSON.stringify({candidate_id: id, revision});
+      if (recrop) path += "/crop";
+      options.body = JSON.stringify({candidate_id: id, revision, ...(recrop ? {box} : {})});
     } else {
       path += "/alternates/" + encodeURIComponent(id) + "?revision=" + revision;
     }
@@ -496,12 +542,13 @@ async function editCrop(method) {
     if (changed) clearFont();
     if (sourceAvailable) {
       page.extraction = reviewed;
-      showLetterSlots(reviewed, reviewed.glyphs.some((slot) => slot.selected), character);
+      showLetterSlots(reviewed, reviewed.glyphs.some((slot) => slot.selected), character, recrop ? id : undefined);
       const status = {PATCH: "Saved", DELETE: "Excluded", PUT: "Restored"}[method];
       notice(status + " crop for “" + character + "” in revision " + revision + ". Compile font to update the preview.");
     }
   } catch (error) {
     notice(error.message, true);
+    if (recrop && !el("crop-editor").hidden) cropError(error.message);
   } finally {
     savingCrop = false;
     disableCropActions(false);
@@ -545,6 +592,19 @@ el("upload").addEventListener("submit", (event) => { event.preventDefault(); sta
 el("sample").addEventListener("click", () => start(true));
 el("view").addEventListener("change", showSourceView);
 el("mask").addEventListener("load", drawCrop);
+el("adjust-crop").addEventListener("click", prepareCropEditor);
+el("crop-editor").addEventListener("input", updateCropPreview);
+el("crop-editor").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const draft = updateCropPreview();
+  if (draft) editCrop("PATCH", draft);
+});
+el("cancel-bounds").addEventListener("click", () => {
+  const {slot, candidate, button} = inspectedCrop;
+  inspectGlyph(slot, candidate, button);
+  el("adjust-crop").focus({preventScroll: true});
+});
+el("reset-bounds").addEventListener("click", () => editCrop("PATCH", null));
 el("use-crop").addEventListener("click", () => editCrop("PATCH"));
 el("exclude-crop").addEventListener("click", () => editCrop("DELETE"));
 el("restore-crop").addEventListener("click", () => editCrop("PUT"));

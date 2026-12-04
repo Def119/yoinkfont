@@ -62,6 +62,12 @@ button:hover:not(:disabled), .download:hover { text-decoration: underline; }
 .cut-guide { position: absolute; border-left: 2px dashed var(--negative); transform: translateX(-50%); pointer-events: none; }
 #crop { max-width: 100%; border: 1px solid var(--border); margin-bottom: 10px; }
 #crop-actions { margin: 0 0 16px; }
+#crop-editor { max-width: 420px; margin-bottom: 16px; }
+#crop-fields { border: 0; padding: 0; margin: 0; min-width: 0; }
+#crop-fields legend { font-weight: 600; margin-bottom: 8px; }
+.crop-edges { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.crop-edges input { width: 100%; font: inherit; padding: 6px; border: 1px solid var(--control); border-radius: 6px; }
+#crop-error { margin: 8px 0 0; }
 #excluded-crops { margin-bottom: 12px; }
 #excluded-candidates { margin-top: 8px; }
 .timings { gap: 12px 24px; padding: 12px 0; font-variant-numeric: tabular-nums; }
@@ -81,6 +87,7 @@ summary { cursor: pointer; margin-top: 12px; }
   main { margin: 0; border-radius: 0; padding: 16px; }
 }
 @media (max-width: 620px) {
+  .crop-edges { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .capture, .panes { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   button, select { min-height: 44px; }
 }

@@ -122,15 +122,21 @@ def propose_join_cut(strip: np.ndarray, spans: list[tuple[int, int]], token: str
     return proposal
 
 
+BASELINE_ANCHORS = "ABCDEFGHIKLMNOPRSTUVWXYZabcdehiklmnorstuvwxz"
+
+
+def rests_on_baseline(character: str) -> bool:
+    return character in BASELINE_ANCHORS or character == "."
+
+
 def place_glyph_baselines(glyphs: list[tuple[str, dict]]) -> None:
     """Seat baseline letters and estimate a local guide for descending ink."""
-    resting_characters = "ABCDEFGHIKLMNOPRSTUVWXYZabcdehiklmnorstuvwxz"
-    anchors = [item["box"] for char, item in glyphs if char in resting_characters]
+    anchors = [item["box"] for char, item in glyphs if char in BASELINE_ANCHORS]
     positions = [(left + right) / 2 for left, _, right, _ in anchors]
     bottoms = [bottom for _, _, _, bottom in anchors]
     for char, item in glyphs:
         left, _, right, bottom = item["box"]
-        if char in resting_characters or char == ".":
+        if rests_on_baseline(char):
             item["baseline"] = bottom
         elif anchors:
             item["baseline"] = round(float(np.interp((left + right) / 2, positions, bottoms)))

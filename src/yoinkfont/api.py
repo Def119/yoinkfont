@@ -6,18 +6,22 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .fixture import sample_page
 from .preprocess import MAX_BYTES
 from .prompts import PROMPT_ID, expected_text, manifest
-from .store import PHOTOS, SourceUnavailable, Store, font_asset_name
+from .store import PHOTOS, CropBox, InvalidCrop, SourceUnavailable, Store, font_asset_name
 
 
 class CandidateSelection(BaseModel):
     candidate_id: Annotated[str, Field(min_length=1)]
     revision: Annotated[int, Field(ge=0, strict=True)]
+
+
+class CandidateCrop(CandidateSelection):
+    box: tuple[StrictInt, StrictInt, StrictInt, StrictInt] | None
 
 
 def create_app(store: Store | None = None) -> FastAPI:
@@ -90,23 +94,29 @@ def create_app(store: Store | None = None) -> FastAPI:
         return result
 
     def edit_glyph(project_id: str, codepoint: int, candidate_id: str, revision: int,
-                   operation: Literal["select", "exclude", "restore"]):
+                   operation: Literal["select", "exclude", "restore", "recrop"], box: CropBox | None = None):
         if not 0 <= codepoint <= 0x10FFFF:
             raise HTTPException(422, "Use the letter's Unicode code point.")
         try:
-            return database.edit_candidate(project_id, chr(codepoint), candidate_id, revision, operation)
+            return database.edit_candidate(project_id, chr(codepoint), candidate_id, revision, operation, box)
         except KeyError as exc:
             raise HTTPException(422, exc.args[0]) from exc
         except LookupError as exc:
             raise HTTPException(404, str(exc)) from exc
         except SourceUnavailable as exc:
             raise HTTPException(410, str(exc)) from exc
+        except InvalidCrop as exc:
+            raise HTTPException(422, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.patch("/v1/projects/{project_id}/glyphs/{codepoint}")
     def select_glyph(project_id: str, codepoint: int, selection: CandidateSelection):
         return edit_glyph(project_id, codepoint, selection.candidate_id, selection.revision, "select")
+
+    @app.patch("/v1/projects/{project_id}/glyphs/{codepoint}/crop")
+    def recrop_glyph(project_id: str, codepoint: int, crop: CandidateCrop):
+        return edit_glyph(project_id, codepoint, crop.candidate_id, crop.revision, "recrop", crop.box)
 
     @app.delete("/v1/projects/{project_id}/glyphs/{codepoint}/alternates/{candidate_id}")
     def exclude_glyph_candidate(project_id: str, codepoint: int, candidate_id: str,

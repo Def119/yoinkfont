@@ -1,9 +1,13 @@
 from io import BytesIO
+import json
 
 from fastapi.testclient import TestClient
 from fontTools.ttLib import TTFont
+from PIL import Image, ImageDraw
 
 from yoinkfont.api import create_app
+from yoinkfont.fixture import sample_page
+from yoinkfont.preprocess import png
 from yoinkfont.store import Store
 from yoinkfont.worker import run_next
 from test_core import alternate_x_fixture, damaged_x_fixture
@@ -195,3 +199,122 @@ def test_exclude_and_restore_an_alternate_without_changing_the_default(tmp_path)
         assert restored["revision"] == 2
         assert x_slot(restored) == original
         assert client.put(alternate_path + "?revision=2").json() == restored
+
+
+def test_recrop_validates_ink_and_exports_the_saved_bounds(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        image = client.get("/v1/sample").content
+        upload = client.post("/v1/projects", files={"image": ("page.png", image, "image/png")}).json()
+        assert run_next(store)
+        project = upload["project_id"]
+        base = "/v1/projects/" + project
+        glyph_url = base + "/glyphs"
+        crop_url = glyph_url + "/120/crop"
+
+        def x_slot(result):
+            return next(slot for slot in result["glyphs"] if slot["character"] == "x")
+
+        original = x_slot(client.get(glyph_url).json())
+        selected, alternate = original["candidates"]
+        left, top, right, bottom = selected["box"]
+        box = [left, top + 4, right, bottom]
+        for invalid in ([0, 0, 2, 2], [-1, top, right, bottom], [left, top, left, bottom],
+                        [left, top + .1, right, bottom]):
+            error = client.patch(crop_url, json={"revision": 0, "candidate_id": selected["id"], "box": invalid})
+            assert error.status_code == 422
+        initial = client.post(base + "/compile?revision=0").json()
+        assert run_next(store)
+
+        reviewed = client.patch(crop_url, json={"revision": 0, "candidate_id": selected["id"], "box": box})
+        assert reviewed.status_code == 200
+        revision = reviewed.json()
+        assert revision["revision"] == 1
+        assert Store(tmp_path).glyphs(project) == revision
+        assert x_slot(revision)["selected"] == selected["id"]
+        assert x_slot(revision)["candidates"] == [
+            {**selected, "box": box, "automatic_box": selected["box"]}, alternate,
+        ]
+        assert x_slot(client.get(upload["status_url"]).json()["result"]["extraction"])["candidates"][0] == selected
+        assert client.patch(crop_url, json={"revision": 0, "candidate_id": selected["id"], "box": None}).status_code == 409
+        fresh = client.post(base + "/compile?revision=1").json()
+        assert fresh["job_id"] != initial["job_id"]
+        assert run_next(store)
+
+        outlines = []
+        for url in ("/assets/ttf?revision=0", "/assets/ttf?revision=1", "/assets/woff2?revision=1"):
+            with TTFont(BytesIO(client.get(base + url).content)) as font:
+                table = font["glyf"]
+                outlines.append(table[font.getBestCmap()[ord("x")]].getCoordinates(table))
+        assert outlines[0] != outlines[1] == outlines[2]
+
+        reset = client.patch(crop_url, json={"revision": 1, "candidate_id": selected["id"], "box": None}).json()
+        assert reset["revision"] == 2
+        assert x_slot(reset) == original
+
+        path = glyph_url + "/120/alternates/" + alternate["id"]
+        assert client.delete(path + "?revision=2").status_code == 200
+        request = {"revision": 3, "candidate_id": alternate["id"], "box": None}
+        assert client.patch(crop_url, json=request).status_code == 409
+        assert client.delete(base + "/source-image").status_code == 204
+        assert client.patch(crop_url, json={**request, "candidate_id": selected["id"]}).status_code == 410
+
+
+def test_recrop_seats_letter_after_removing_baseline_speck(tmp_path):
+    store = Store(tmp_path)
+    payload, annotations = sample_page()
+    letter = next(word["letters"][0] for word in annotations if word["text"] == "box")
+    left, _, _, ink_bottom = letter["box"]
+    with Image.open(BytesIO(payload)) as image:
+        ImageDraw.Draw(image).rectangle((left + 1, ink_bottom + 3, left + 3, ink_bottom + 4), fill="#182a40")
+        payload = png(image)
+
+    with TestClient(create_app(store)) as client:
+        upload = client.post("/v1/projects", files={"image": ("speck.png", payload, "image/png")}).json()
+        assert run_next(store)
+        project = upload["project_id"]
+        base = "/v1/projects/" + project
+
+        def slot(result, character):
+            return next(item for item in result["glyphs"] if item["character"] == character)
+
+        b = slot(client.get(base + "/glyphs").json(), "b")
+        original, *alternates = b["candidates"]
+        assert b["selected"] == original["id"]
+        assert original["baseline"] > ink_bottom
+        box = [*original["box"][:3], ink_bottom]
+        with store.connect() as db:
+            db.execute("UPDATE projects SET revision=1, crop_boxes=? WHERE id=?",
+                       (json.dumps({original["id"]: box}), project))
+
+        legacy = slot(client.get(base + "/glyphs").json(), "b")["candidates"][0]
+        assert legacy["crop_baseline_pending"]
+        assert legacy["baseline"] == original["baseline"]
+        assert client.post(base + "/compile?revision=1").status_code == 202
+        assert run_next(store)
+
+        response = client.patch(base + "/glyphs/98/crop", json={
+            "candidate_id": original["id"], "revision": 1, "box": box,
+        })
+        assert response.status_code == 200
+        corrected = response.json()
+        assert corrected["revision"] == 2
+        assert slot(corrected, "b")["candidates"] == [
+            {**original, "box": box, "automatic_box": original["box"],
+             "baseline": ink_bottom, "automatic_baseline": original["baseline"]}, *alternates,
+        ]
+        assert client.post(base + "/compile?revision=2").status_code == 202
+        assert run_next(store)
+        minimums = []
+        for revision in (1, 2):
+            with TTFont(BytesIO(client.get(base + f"/assets/ttf?revision={revision}").content)) as font:
+                minimums.append(font["glyf"][font.getBestCmap()[ord("b")]].yMin)
+        assert minimums[0] > minimums[1] == 0
+
+        q = slot(corrected, "q")["candidates"][0]
+        adjusted = [*q["box"][:3], q["box"][3] - 2]
+        response = client.patch(base + "/glyphs/113/crop", json={
+            "candidate_id": q["id"], "revision": 2, "box": adjusted,
+        })
+        assert response.status_code == 200
+        assert slot(response.json(), "q")["candidates"][0]["baseline"] == q["baseline"]

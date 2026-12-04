@@ -79,10 +79,28 @@
           <div id="candidates" class="tokens" aria-label="Candidate occurrences"></div>
           <canvas id="crop" role="img" aria-label="Magnified ink crop" hidden></canvas>
           <div class="actions" id="crop-actions" hidden>
+            <button id="adjust-crop" class="secondary" type="button">Adjust crop</button>
             <button id="use-crop" type="button">Use this crop</button>
             <button id="exclude-crop" class="secondary" type="button">Exclude crop</button>
             <button id="restore-crop" type="button" hidden>Restore crop</button>
           </div>
+          <form id="crop-editor" hidden>
+            <fieldset id="crop-fields">
+              <legend>Crop bounds (px)</legend>
+              <div class="crop-edges">
+                <label>Left <input id="crop-left" type="number" min="0" step="1" required></label>
+                <label>Top <input id="crop-top" type="number" min="0" step="1" required></label>
+                <label>Right <input id="crop-right" type="number" min="1" step="1" required></label>
+                <label>Bottom <input id="crop-bottom" type="number" min="1" step="1" required></label>
+              </div>
+              <p id="crop-error" class="error" role="status" hidden></p>
+              <div class="actions">
+                <button id="save-bounds" type="submit" disabled>Save crop</button>
+                <button id="cancel-bounds" class="secondary" type="button">Cancel</button>
+                <button id="reset-bounds" class="secondary" type="button" hidden>Reset to original</button>
+              </div>
+            </fieldset>
+          </form>
           <details id="excluded-crops" hidden>
             <summary>Excluded crops</summary>
             <div id="excluded-candidates" class="tokens" aria-label="Excluded occurrences"></div>
