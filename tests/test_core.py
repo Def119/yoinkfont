@@ -12,6 +12,7 @@ from yoinkfont.extract import extract_page, find_line_spans, merge_runs, place_g
 from yoinkfont.fixture import sample_page
 from yoinkfont.preprocess import ImageIssue, png, prepare_page
 from yoinkfont.prompts import PARAGRAPH, coverage, expected_text
+from yoinkfont.ranking import rank_candidates
 from yoinkfont.strokes import group_detached_strokes
 
 
@@ -435,3 +436,69 @@ def test_two_plausible_cut_locations_stay_in_review():
     word, = extraction["words"]
     assert word["status"] == "review"
     assert "proposed_cut" not in word
+
+
+def damaged_x_fixture(words=("box",)):
+    payload, annotations = sample_page()
+    with Image.open(BytesIO(payload)) as page:
+        draw = ImageDraw.Draw(page)
+        for word in annotations:
+            if word["text"] in words:
+                letter = next(letter for letter in word["letters"] if letter["character"] == "x")
+                left, top, right, _ = letter["box"]
+                draw.rectangle((left, top + 6, right - 1, top + 7),
+                               fill=page.getpixel((0, 0)))
+        return png(page), annotations
+
+
+def test_ranking_selects_intact_x_and_keeps_the_damaged_crop_for_review():
+    payload, annotations = damaged_x_fixture()
+    images, _ = prepare_page(payload)
+    extraction = extract_page(images["mask"], PARAGRAPH)
+    slot = next(slot for slot in extraction["glyphs"] if slot["character"] == "x")
+    intact, damaged = slot["candidates"]
+
+    assert extraction["words"][intact["word_id"]]["text"] == "extra"
+    assert extraction["words"][damaged["word_id"]]["text"] == "box"
+    assert slot["selected"] == intact["id"]
+    assert "separate ink pieces" in damaged["review_reason"]
+    assert "review_reason" not in intact
+    word_id, offset = map(int, damaged["id"].split("-"))
+    assert all(abs(actual - expected) < 5 for actual, expected in
+               zip(damaged["box"], annotations[word_id]["letters"][offset]["box"], strict=True))
+    assert any("Preferred x in extra" in warning for warning in extraction["warnings"])
+
+    assets, _ = compile_font(images["mask"], extraction)
+    for format in ("ttf", "woff2"):
+        with TTFont(BytesIO(assets[format])) as font:
+            assert font["glyf"][font.getBestCmap()[ord("x")]].numberOfContours == 1
+
+
+def test_ranking_keeps_source_order_when_both_x_crops_have_broken_strokes():
+    payload, _ = damaged_x_fixture(("box", "extra"))
+    images, _ = prepare_page(payload)
+    extraction = extract_page(images["mask"], PARAGRAPH)
+    slot = next(slot for slot in extraction["glyphs"] if slot["character"] == "x")
+
+    assert len(slot["candidates"]) == 2
+    assert extraction["words"][slot["candidates"][0]["word_id"]]["text"] == "box"
+    assert slot["selected"] == slot["candidates"][0]["id"]
+    assert all("review_reason" not in item for item in slot["candidates"])
+
+
+def test_ranking_promotes_the_connected_crop_that_supports_the_comparison():
+    continuous = Image.new("L", (32, 32), 0)
+    draw = ImageDraw.Draw(continuous)
+    draw.line((1, 1, 30, 30), fill=255, width=3)
+    draw.line((30, 1, 1, 30), fill=255, width=3)
+    broken = np.array(continuous)
+    broken[8:10, :] = 0
+    different = np.zeros_like(broken)
+    different[1:4, :] = different[-4:-1, :] = 255
+    ink = np.hstack((broken, different, np.asarray(continuous))) > 0
+    candidates = [{"id": name, "box": [left, 0, left + 32, 32]}
+                  for name, left in (("broken", 0), ("different", 32), ("connected", 64))]
+
+    ranked = rank_candidates(ink, "x", candidates)
+    assert [candidate["id"] for candidate in ranked] == ["connected", "different", "broken"]
+    assert "review_reason" not in ranked[1]
