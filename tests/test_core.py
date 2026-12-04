@@ -12,6 +12,7 @@ from yoinkfont.extract import extract_page, find_line_spans, merge_runs, place_g
 from yoinkfont.fixture import sample_page
 from yoinkfont.preprocess import ImageIssue, png, prepare_page
 from yoinkfont.prompts import PARAGRAPH, coverage, expected_text
+from yoinkfont.strokes import group_detached_strokes
 
 
 def test_base_prompt_and_optional_coverage():
@@ -305,3 +306,83 @@ def test_close_word_boundary_with_weak_spacing_withholds_neighboring_letters():
     assert any("spacing" in warning and "withheld" in warning for warning in extraction["warnings"])
     assert all(item["word_id"] not in {1, 2}
                for slot in extraction["glyphs"] for item in slot["candidates"])
+
+
+def detached_stroke_fixture(joined_neighbor: bool = False):
+    payload, annotations = sample_page()
+    words = {word["text"]: word for word in annotations}
+    with Image.open(BytesIO(payload)) as original:
+        image = original.copy()
+    paper = image.getpixel((0, 0))
+    draw = ImageDraw.Draw(image)
+    for token, offset in (("quick", 2), ("jazz", 0)):
+        letter = words[token]["letters"][offset]
+        left, top, right, bottom = letter["box"]
+        ink_rows = (np.asarray(image.crop(letter["box"])) != paper).any(axis=(1, 2))
+        dot_start, dot_end = runs(ink_rows)[0]
+        dot = (left, top + dot_start, right, top + dot_end)
+        patch = image.crop(dot)
+        dot_columns = runs((np.asarray(patch) != paper).any(axis=(0, 2)))
+        patch = patch.crop((dot_columns[0][0], 0, dot_columns[-1][1], patch.height))
+        draw.rectangle((left, dot[1], right - 1, dot[3] - 1), fill=paper)
+        dot_left = left - patch.width - 3
+        image.paste(patch, (dot_left, dot[1]))
+        letter["box"] = (dot_left, top, right, bottom)
+    letter = words["past"]["letters"][-1]
+    left, top, right, bottom = letter["box"]
+    draw.rectangle((left, top, right - 1, bottom - 1), fill=paper)
+    draw.rectangle((left + 2, top, left + 5, bottom - 1), fill="#182a40")
+    draw.rectangle((left + 8, top + 7, left + 15, top + 9), fill="#182a40")
+    letter["box"] = (left + 2, top, left + 16, bottom)
+    if joined_neighbor:
+        c, k = words["quick"]["letters"][-2:]
+        y = c["baseline"] - 4
+        draw.line((c["box"][2] - 4, y, k["box"][0] + 8, y), fill="#182a40", width=2)
+    return png(image), annotations
+
+
+def test_offset_dots_and_crossbar_stay_with_their_glyphs_through_export():
+    payload, annotations = detached_stroke_fixture()
+    images, _ = prepare_page(payload)
+    extraction = extract_page(images["mask"], PARAGRAPH)
+    assert all(word["status"] == "proposed" for word in extraction["words"])
+    assert extraction["warnings"] == ["Grouped detached strokes in quick, past, jazz."]
+    assert sum(len(slot["candidates"]) for slot in extraction["glyphs"]) == len("".join(PARAGRAPH.split()))
+    assets, _ = compile_font(images["mask"], extraction)
+    with Image.open(BytesIO(images["mask"])) as mask, TTFont(BytesIO(assets["ttf"])) as font:
+        for character, token in (("i", "quick"), ("j", "jazz"), ("t", "past")):
+            slot = next(slot for slot in extraction["glyphs"] if slot["character"] == character)
+            candidate = next(item for item in slot["candidates"] if item["id"] == slot["selected"])
+            word_id, offset = map(int, candidate["id"].split("-"))
+            assert annotations[word_id]["text"] == token
+            letter = annotations[word_id]["letters"][offset]
+            assert all(abs(actual - expected) <= 1
+                       for actual, expected in zip(candidate["box"], letter["box"], strict=True))
+            assert len(runs((np.asarray(mask.crop(candidate["box"])) < 128).any(axis=0))) == 2
+            assert font["glyf"][font.getBestCmap()[ord(character)]].numberOfContours == 2
+
+
+def test_detached_dot_does_not_hide_a_joined_pair():
+    payload, _ = detached_stroke_fixture(joined_neighbor=True)
+    images, _ = prepare_page(payload)
+    extraction = extract_page(images["mask"], PARAGRAPH)
+    quick = next(word for word in extraction["words"] if word["text"] == "quick")
+    following = extraction["words"][quick["id"] + 1]
+
+    assert quick["status"] == "review"
+    assert "Detached ink" in quick["reason"]
+    with Image.open(BytesIO(images["mask"])) as mask:
+        assert len(runs((np.asarray(mask.crop(quick["box"])) < 128).any(axis=0))) == len("quick")
+    assert following["text"] == "lunch"
+    assert following["status"] == "proposed"
+    assert all(item["word_id"] != quick["id"]
+               for slot in extraction["glyphs"] for item in slot["candidates"])
+
+
+def test_dot_between_two_plausible_stems_needs_review():
+    ink = np.zeros((32, 20), dtype=bool)
+    ink[9:31, 2:5] = True
+    ink[2:5, 8:11] = True
+    ink[9:31, 14:17] = True
+
+    assert group_detached_strokes(ink, runs(ink.any(axis=0)), "ii") == []

@@ -5,6 +5,7 @@ import numpy as np
 from PIL import Image
 
 from .alignment import align_spans, find_extra_region, repair_word_boundaries
+from .strokes import group_detached_strokes
 
 
 def runs(occupied: np.ndarray) -> list[tuple[int, int]]:
@@ -130,6 +131,7 @@ def extract_page(mask_png: bytes, text: str) -> dict:
                              [(start - left, end - left) for start, end in parts]))
 
     glyphs_by_line: dict[int, list[tuple[str, dict]]] = {}
+    regrouped_words, stroke_reviews = [], []
     for index, (left, top, right, bottom, baseline, token, parts) in enumerate(detected):
         word = {"id": index, "box": [left, top, right, bottom], "text": None,
                 "status": "unmatched"}
@@ -142,6 +144,19 @@ def extract_page(mask_png: bytes, text: str) -> dict:
             continue
         word["text"] = token
         strip = ink[top:bottom, left:right]
+        if len(token) > 1 and any(char in token for char in "ijt"):
+            columns = runs(strip.any(axis=0))
+            grouped = group_detached_strokes(strip, columns, token)
+            if grouped:
+                parts = grouped
+                regrouped_words.append(token)
+            elif grouped == []:
+                word["status"] = "review"
+                word["reason"] = "Detached ink could not be assigned to one crop per letter."
+                stroke_reviews.append(token)
+                continue
+            elif parts is None:
+                parts = columns
         if parts is None:
             parts = [(0, right - left)] if len(token) == 1 else runs(strip.any(axis=0))
         if len(parts) != len(token):
@@ -180,7 +195,11 @@ def extract_page(mask_png: bytes, text: str) -> dict:
             f"Found {len(detected)} word regions for {len(expected)} expected words. "
             "Check the prompt, framing, and spacing between words."
         )
-    if any(word["status"] == "review" for word in words):
+    if regrouped_words:
+        warnings.append("Grouped detached strokes in " + ", ".join(dict.fromkeys(regrouped_words)) + ".")
+    if stroke_reviews:
+        warnings.append("Detached ink needs review in " + ", ".join(dict.fromkeys(stroke_reviews)) + ".")
+    if any(word["status"] == "review" and "reason" not in word for word in words):
         warnings.append("Some word regions could not be split into the expected letters and punctuation.")
     return {
         "lines": lines,
