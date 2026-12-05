@@ -1,6 +1,6 @@
 from copy import deepcopy
 from io import BytesIO
-from math import cos, radians, sin
+from math import cos, radians, sin, tan
 from statistics import median
 from time import perf_counter
 from xml.etree import ElementTree
@@ -14,6 +14,8 @@ from fontTools.svgLib import SVGPath
 from fontTools.ttLib.tables._g_l_y_f import Glyph
 from PIL import Image, ImageOps
 import vtracer
+
+from .font_style import line_metrics, style_glyph
 
 
 DEFAULT_SIDEBEARING = 35
@@ -108,7 +110,7 @@ def replacement_outline(candidate: dict):
 
 
 def preview_glyph_metrics(mask_png: bytes, extraction: dict, character: str, candidate: dict,
-                          metrics: dict[str, int]) -> dict:
+                          metrics: dict[str, int], settings: dict | None = None) -> dict:
     if "replacement" in candidate:
         original = replacement_outline(candidate)
     else:
@@ -122,9 +124,11 @@ def preview_glyph_metrics(mask_png: bytes, extraction: dict, character: str, can
     if original.numberOfContours == 0:
         raise ValueError("The crop has no traceable outline.")
 
-    def outline(settings):
+    def outline(glyph_metrics):
         glyph = deepcopy(original)
-        advance = measure_glyph(glyph, settings, character)
+        advance = measure_glyph(glyph, glyph_metrics, character)
+        if settings:
+            glyph, advance, _ = style_glyph(glyph, advance, settings)
         pen = SVGPathPen(None)
         glyph.draw(pen, None)
         return {
@@ -142,8 +146,10 @@ def preview_glyph_metrics(mask_png: bytes, extraction: dict, character: str, can
     return {"saved": reference, "draft": draft}
 
 
-def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sample"):
+def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sample", *,
+                 settings: dict | None = None, formats: tuple[str, ...] = ("ttf", "woff2")):
     started = perf_counter()
+    settings = settings or {}
     selected = selected_crops(extraction)
     if not selected:
         raise ValueError("No usable letters are available to compile.")
@@ -152,6 +158,7 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
     glyphs = {name: TTGlyphPen(None).glyph() for name in (".notdef", "space")}
     advances = {".notdef": (500, 0), "space": (275, 0)}
     mapping = {32: "space"}
+    weight_limited = []
     for char, candidate in selected.items():
         if "replacement" in candidate:
             glyph = replacement_outline(candidate)
@@ -164,6 +171,10 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
             continue
         name = f"uni{ord(char):04X}"
         advance = measure_glyph(glyph, candidate.get("metrics", {}), char)
+        if settings:
+            glyph, advance, limited = style_glyph(glyph, advance, settings)
+            if limited:
+                weight_limited.append(char)
         glyphs[name] = glyph
         advances[name] = (advance, glyph.xMin)
         mapping[ord(char)] = name
@@ -171,22 +182,25 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
         raise ValueError("The selected letters have no traceable outlines.")
     ascender = max(800, *(g.yMax for g in glyphs.values() if g.numberOfContours))
     descender = min(-250, *(g.yMin for g in glyphs.values() if g.numberOfContours))
+    line_ascent, line_descent, gap = line_metrics(ascender, descender, settings.get("line_height_percent", 100))
+    slant = settings.get("slant_degrees", 0)
     builder = FontBuilder(UNITS_PER_EM, isTTF=True)
     builder.setupGlyphOrder(list(glyphs))
     builder.setupCharacterMap(mapping)
     builder.setupGlyf(glyphs)
     builder.setupHorizontalMetrics(advances)
-    builder.setupHorizontalHeader(ascent=ascender, descent=descender)
+    builder.setupHorizontalHeader(ascent=line_ascent, descent=line_descent, lineGap=gap,
+                                  caretSlopeRise=1000 if slant else 1, caretSlopeRun=round(1000 * tan(radians(slant))))
     postscript = "".join(char for char in family if char.isascii() and char.isalnum())
     builder.setupNameTable({"familyName": family, "styleName": "Regular",
                             "fullName": f"{family} Regular",
                             "psName": f"{postscript or 'Yoinkfont'}-Regular"})
-    builder.setupOS2(sTypoAscender=ascender, sTypoDescender=descender,
-                     usWinAscent=ascender, usWinDescent=-descender)
-    builder.setupPost()
+    builder.setupOS2(sTypoAscender=line_ascent, sTypoDescender=line_descent, sTypoLineGap=gap,
+                     usWinAscent=ascender, usWinDescent=-descender, version=4, fsSelection=0x80)
+    builder.setupPost(italicAngle=-slant)
     builder.font.recalcTimestamp = False
     assets = {}
-    for extension in ("ttf", "woff2"):
+    for extension in formats:
         builder.font.flavor = None if extension == "ttf" else extension
         buffer = BytesIO()
         builder.save(buffer)
@@ -198,6 +212,9 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
     report = {
         "family": family,
         "characters": character_status,
+        "settings": settings,
+        "line_height_units": line_ascent - line_descent + gap,
+        "weight_limited": weight_limited,
         "sizes": {ext: len(data) for ext, data in assets.items()},
         "elapsed_ms": round((perf_counter() - started) * 1000, 1),
     }

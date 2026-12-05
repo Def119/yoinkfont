@@ -1,5 +1,6 @@
 import {drawMetricsPreview} from "./metrics-preview.js";
 import {createGlyphDrawing} from "./glyph-drawing.js";
+import {createFontSettingsEditor} from "./font-settings.js";
 
 const el = (id) => document.getElementById(id);
 let prompt;
@@ -21,11 +22,13 @@ let metricsPreviewTimer;
 let metricsPreviewRequest;
 const cropEdges = ["crop-left", "crop-top", "crop-right", "crop-bottom"];
 const drawing = createGlyphDrawing(el("glyph-drawing"), refreshReplacementActions);
+const fontSettings = createFontSettingsEditor(() => ({project, revision}), saveFontSettings);
 
 function disableCropActions(disabled) {
   for (const button of el("crop-actions").querySelectorAll("button")) button.disabled = disabled;
   el("replace-glyph").disabled = disabled;
   el("crop-fields").disabled = el("metric-fields").disabled = el("replacement-fields").disabled = disabled;
+  fontSettings.setLocked(disabled);
 }
 
 function notice(message, error = false) {
@@ -70,6 +73,8 @@ function reset() {
   page = null;
   revision = 0;
   sourceAvailable = false;
+  fontSettings.setAvailable(false);
+  fontSettings.setSaved({});
   clearTimeout(sourceExpiryTimer);
   el("source-retention").hidden = true;
   clearFont();
@@ -88,6 +93,7 @@ function reset() {
 
 function showUnavailableSource(removed) {
   sourceAvailable = false;
+  fontSettings.setAvailable(false);
   page = null;
   hideSelection();
   for (const id of ["source", "mask"]) {
@@ -411,6 +417,7 @@ function showRun(job) {
   const ready = extraction.glyphs.filter((slot) => slot.selected).length;
   el("coverage").textContent = ready + " of " + extraction.glyphs.length + " character slots have candidates.";
   el("compile").disabled = !ready;
+  fontSettings.setAvailable(ready > 0);
   for (const id of ["lines", "words", "warnings"]) el(id).replaceChildren();
   el("selection").textContent = "Choose a line, word, or letter to locate it on the page.";
   extraction.lines.forEach((line, index) => {
@@ -461,7 +468,7 @@ function showRun(job) {
 }
 
 function renderText() {
-  for (const id of ["render", "reference"]) {
+  for (const id of ["render", "reference", "font-draft"]) {
     const paragraph = el(id);
     paragraph.textContent = el("text").value;
     paragraph.style.fontSize = el("size").value + "px";
@@ -491,11 +498,13 @@ async function showFont(job) {
   document.fonts.add(extracted);
   faces.push(extracted);
   el("render").style.fontFamily = '"' + extracted.family + '", sans-serif';
+  el("render").style.lineHeight = result.line_height_units ? result.line_height_units / 1000 : "";
   el("reference-panel").hidden = true;
   if (reference) {
     document.fonts.add(reference);
     faces.push(reference);
     el("reference").style.fontFamily = '"' + reference.family + '", sans-serif';
+    el("reference").style.lineHeight = result.reference.line_height_units ? result.reference.line_height_units / 1000 : "";
     el("reference-panel").hidden = false;
   }
   el("font-panes").hidden = el("downloads").hidden = false;
@@ -518,6 +527,7 @@ async function showFont(job) {
 async function readProject() {
   const state = await request("/v1/projects/" + project);
   revision = state.revision;
+  fontSettings.setSaved(state.font_settings || {});
   for (const input of el("footers").querySelectorAll("input")) {
     input.checked = state.footers.includes(input.value);
   }
@@ -535,6 +545,30 @@ async function readProject() {
   const compiled = state.jobs.find((job) => job.kind === "compile");
   if (compiled && compiled.revision === revision) {
     await poll("/v1/jobs/" + compiled.id, "Compilation").then(showFont);
+  }
+}
+
+async function saveFontSettings(settings) {
+  if (!sourceAvailable || savingCrop || compiling) throw new Error("Wait for the current operation before saving.");
+  savingCrop = true;
+  disableCropActions(true);
+  el("compile").disabled = el("sample").disabled = el("submit").disabled = el("remove").disabled = true;
+  try {
+    const edited = await request("/v1/projects/" + project + "/settings", {
+      method: "PATCH", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({revision, settings}),
+    });
+    if (edited.revision !== revision) {
+      revision = edited.revision;
+      if (page) page.extraction.revision = revision;
+      clearFont("Adjustments saved. Compile font to update the specimen and downloads.");
+    }
+    return edited.font_settings;
+  } finally {
+    savingCrop = false;
+    disableCropActions(false);
+    el("compile").disabled = !sourceAvailable;
+    el("sample").disabled = el("submit").disabled = el("remove").disabled = false;
   }
 }
 
@@ -695,10 +729,14 @@ function openReplacementEditor() {
 function applyGlyphEdit(reviewed, character, candidate) {
   const changed = reviewed.revision !== revision;
   revision = reviewed.revision;
-  if (changed) clearFont();
+  if (changed) {
+    fontSettings.close();
+    clearFont();
+  }
   if (sourceAvailable) {
     page.extraction = reviewed;
     const count = reviewed.glyphs.filter((slot) => slot.selected).length;
+    fontSettings.setAvailable(count > 0);
     el("coverage").textContent = count + " of " + reviewed.glyphs.length + " character slots have candidates.";
     showLetterSlots(reviewed, count > 0, character, candidate);
   }
@@ -910,7 +948,8 @@ el("remove").addEventListener("click", async () => {
 try {
   [prompt] = await request("/v1/prompts");
   el("prompt").textContent = prompt.text;
-  el("text").value = prompt.specimen;
+  el("text").value = prompt.specimen + "\nToday felt extra warm.";
+  renderText();
   for (const footer of prompt.footers) {
     const label = document.createElement("label");
     const input = document.createElement("input");

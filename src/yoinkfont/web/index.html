@@ -173,10 +173,42 @@
         </details>
       </section>
       <section id="specimen" aria-labelledby="specimen-title">
-        <div class="headline"><h2 id="specimen-title">Font specimen</h2><button id="compile" disabled>Compile font</button></div>
+        <div class="headline"><h2 id="specimen-title">Font specimen</h2>
+          <div class="specimen-actions">
+            <button id="adjust-font" class="secondary" type="button" aria-controls="font-settings-editor" aria-expanded="false" disabled>Adjust font</button>
+            <button id="compile" disabled>Compile font</button>
+          </div>
+        </div>
         <label for="text">Try new text</label>
-        <textarea id="text" rows="2">I will remember the little things.</textarea>
+        <textarea id="text" rows="2">I will remember the little things.
+Today felt extra warm.</textarea>
         <label class="view-label">Size <select id="size"><option>14</option><option selected>16</option><option>32</option><option>48</option></select> px</label>
+        <form id="font-settings-editor" hidden>
+          <fieldset id="font-settings-fields">
+            <legend>Font adjustments</legend>
+            <div class="metrics-layout">
+              <div>
+                <div class="metric-inputs">
+                  <label>Stroke weight <input name="weight" type="number" min="-24" max="32" step="1" value="0" required></label>
+                  <label>Letter spacing <input name="letter_spacing" type="number" min="-60" max="150" step="1" value="0" required></label>
+                  <label>Line height (%) <input name="line_height_percent" type="number" min="80" max="180" step="1" value="100" required></label>
+                  <label>Slant (°) <input name="slant_degrees" type="number" min="-20" max="20" step="1" value="0" required></label>
+                </div>
+                <p class="help font-units">Weight and spacing use font units. Positive slant leans right.</p>
+                <div class="actions">
+                  <button id="save-font-settings" type="submit" disabled>Save adjustments</button>
+                  <button id="cancel-font-settings" class="secondary" type="button">Cancel</button>
+                  <button id="reset-font-settings" class="secondary" type="button">Restore defaults</button>
+                </div>
+              </div>
+              <div>
+                <h3>Live draft</h3>
+                <p id="font-draft" class="specimen" hidden></p>
+                <p id="font-draft-status" class="help" role="status"></p>
+              </div>
+            </div>
+          </fieldset>
+        </form>
         <div class="panes" id="font-panes" hidden>
           <article><h3>Extracted font</h3><p id="render" class="specimen"></p></article>
           <article id="reference-panel" hidden><h3>Reference crops</h3><p id="reference" class="specimen"></p></article>

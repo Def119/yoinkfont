@@ -46,7 +46,8 @@ class Store:
                     expires REAL NOT NULL, deleted_source INTEGER NOT NULL DEFAULT 0,
                     revision INTEGER NOT NULL DEFAULT 0, selections TEXT NOT NULL DEFAULT '{}',
                     exclusions TEXT NOT NULL DEFAULT '{}', crop_boxes TEXT NOT NULL DEFAULT '{}',
-                    glyph_metrics TEXT NOT NULL DEFAULT '{}', replacements TEXT NOT NULL DEFAULT '{}'
+                    glyph_metrics TEXT NOT NULL DEFAULT '{}', replacements TEXT NOT NULL DEFAULT '{}',
+                    font_settings TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
@@ -68,6 +69,7 @@ class Store:
                 ("projects", "crop_boxes", "TEXT NOT NULL DEFAULT '{}'"),
                 ("projects", "glyph_metrics", "TEXT NOT NULL DEFAULT '{}'"),
                 ("projects", "replacements", "TEXT NOT NULL DEFAULT '{}'"),
+                ("projects", "font_settings", "TEXT NOT NULL DEFAULT '{}'"),
                 ("jobs", "revision", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
@@ -117,6 +119,7 @@ class Store:
         del state["crop_boxes"]
         del state["glyph_metrics"]
         del state["replacements"]
+        state["font_settings"] = json.loads(state["font_settings"])
         return {**state, "footers": json.loads(row["footers"]), "jobs": [dict(j) for j in jobs]}
 
     def job(self, job_id: str):
@@ -249,12 +252,32 @@ class Store:
                            "glyph_metrics=?, replacements=? WHERE id=?",
                            (revision, json.dumps(selections), json.dumps(exclusions), json.dumps(crop_boxes),
                             json.dumps(glyph_metrics), json.dumps(replacements), project))
-                db.execute("UPDATE jobs SET status='failed', finished=?, error=? WHERE project=? "
-                           "AND kind='compile' AND revision<? AND status IN ('queued','running')",
-                           (time(), "Compilation was superseded by a newer edit.", project, revision))
+                supersede_compiles(db, project, revision)
             if previous:
                 slot["candidates"].pop()
             return apply_review(extraction, selections, exclusions, crop_boxes, glyph_metrics, replacements, revision)
+
+    def set_font_settings(self, project: str, revision: int, settings: dict) -> dict:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            state = db.execute("SELECT revision, expires, deleted_source, font_settings FROM projects WHERE id=?",
+                               (project,)).fetchone()
+            if state is None:
+                raise LookupError("Project not found.")
+            if state["deleted_source"] or state["expires"] <= time():
+                raise SourceUnavailable("The source photo has expired or was removed.")
+            if revision != state["revision"]:
+                raise ValueError("This project has a newer edit. Reload before saving.")
+            ready = db.execute("SELECT 1 FROM jobs WHERE project=? AND kind='extract' AND status='succeeded'",
+                               (project,)).fetchone()
+            if not ready:
+                raise ValueError("The extraction is not ready.")
+            if settings != json.loads(state["font_settings"]):
+                revision += 1
+                db.execute("UPDATE projects SET revision=?, font_settings=? WHERE id=?",
+                           (revision, json.dumps(settings), project))
+                supersede_compiles(db, project, revision)
+        return {"revision": revision, "font_settings": settings}
 
     def queue_compile(self, project: str, revision: int | None = None) -> str:
         with self.connect() as db:
@@ -327,6 +350,12 @@ class Store:
                            (project, *PHOTOS))
             else:
                 db.execute("DELETE FROM projects WHERE id=?", (project,))
+
+
+def supersede_compiles(db, project, revision):
+    db.execute("UPDATE jobs SET status='failed', finished=?, error=? WHERE project=? "
+               "AND kind='compile' AND revision<? AND status IN ('queued','running')",
+               (time(), "Compilation was superseded by a newer edit.", project, revision))
 
 
 def crop_ink_bottom(mask: bytes, box: CropBox) -> int:

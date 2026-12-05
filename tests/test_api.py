@@ -1,9 +1,10 @@
 from io import BytesIO
 import json
-from math import cos, radians, sin
+from math import cos, radians, sin, tan
 
 import pytest
 from fastapi.testclient import TestClient
+from fontTools.pens.areaPen import AreaPen
 from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw
@@ -530,3 +531,92 @@ def test_replace_glyph_from_image_and_drawing(tmp_path):
         assert client.delete(base + "/source-image").status_code == 204
         assert client.get(base + "/assets/ttf", params={"revision": 2}).status_code == 200
         assert client.put(x_url + "/replace", data={"revision": 3}, files=replacement_image).status_code == 410
+
+
+def test_font_settings_preview_matches_exports_and_saves_a_revision(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        image = client.get("/v1/sample").content
+        upload = client.post("/v1/projects", files={"image": ("page.png", image, "image/png")}).json()
+        assert run_next(store)
+        project = "/v1/projects/" + upload["project_id"]
+        settings_url = project + "/settings"
+        original = client.get(project + "/glyphs").json()
+        assert client.get(project).json()["font_settings"] == {}
+
+        def preview(settings):
+            response = client.post(settings_url + "/preview", json={"revision": 0, "settings": settings})
+            assert response.status_code == 200, response.text
+            assert response.headers["cache-control"] == "no-store"
+            return response
+
+        def measurements(content, character):
+            with TTFont(BytesIO(content)) as font:
+                name = font.getBestCmap()[ord(character)]
+                glyph = font["glyf"][name]
+                area_pen = AreaPen(None)
+                glyph.draw(area_pen, font["glyf"])
+                return (
+                    list(glyph.getCoordinates(font["glyf"])[0]),
+                    font["hmtx"][name][0],
+                    glyph.numberOfContours,
+                    abs(area_pen.value),
+                )
+
+        neutral = preview({}).content
+        before = measurements(neutral, "o")
+        for weight in (-18, 18):
+            weighted = measurements(preview({"weight": weight}).content, "o")
+            assert weighted[2] == before[2] == 2
+            assert (weighted[3] - before[3]) * weight > 0
+        slanted = measurements(preview({"slant_degrees": 12}).content, "o")
+        assert slanted[0] != before[0]
+        for (x, y), (leaning_x, leaning_y) in zip(before[0], slanted[0], strict=True):
+            assert leaning_y == y
+            assert leaning_x == pytest.approx(x + y * tan(radians(12)), abs=.5)
+        settings = {"weight": 18, "letter_spacing": 55, "line_height_percent": 150, "slant_degrees": 12}
+        styled = preview(settings)
+        narrow = preview({**settings, "letter_spacing": 0, "line_height_percent": 85})
+        assert measurements(styled.content, "o")[1] == measurements(narrow.content, "o")[1] + 55
+        assert measurements(styled.content, " ")[1] == measurements(narrow.content, " ")[1]
+        assert int(styled.headers["X-Yoinkfont-Line-Height"]) > int(narrow.headers["X-Yoinkfont-Line-Height"])
+        assert client.get(project + "/glyphs").json() == original
+        assert len(client.get(project).json()["jobs"]) == 1
+        assert client.patch(settings_url, json={"revision": 0, "settings": {"weight": 50}}).status_code == 422
+
+        stale = client.post(project + "/compile?revision=0").json()
+        claimed = store.claim()
+        assert claimed["id"] == stale["job_id"]
+        saved = client.patch(settings_url, json={"revision": 0, "settings": settings})
+        assert saved.json() == {"revision": 1, "font_settings": settings}
+        assert client.get(stale["status_url"]).json()["status"] == "failed"
+        assert client.patch(settings_url, json={"revision": 0, "settings": {}}).status_code == 409
+        assert client.post(settings_url + "/preview", json={"revision": 0, "settings": {}}).status_code == 409
+        assert client.patch(settings_url, json={"revision": 1, "settings": settings}).json() == saved.json()
+        assert client.get(project).json()["font_settings"] == settings
+        assert client.get(project + "/glyphs").json()["glyphs"] == original["glyphs"]
+
+        queued = client.post(project + "/compile?revision=1").json()
+        assert run_next(store)
+        report = client.get(queued["status_url"]).json()["result"]
+        assert report["settings"] == settings
+        for extension in ("ttf", "woff2"):
+            content = client.get(project + f"/assets/{extension}?revision=1").content
+            for character in ("o", "q", "i", " "):
+                assert measurements(content, character) == measurements(styled.content, character)
+            with TTFont(BytesIO(content)) as font:
+                hhea, os2 = font["hhea"], font["OS/2"]
+                assert font["post"].italicAngle == -12
+                assert (hhea.ascent, hhea.descent, hhea.lineGap) == (
+                    os2.sTypoAscender, os2.sTypoDescender, os2.sTypoLineGap,
+                )
+                assert hhea.ascent - hhea.descent + hhea.lineGap == int(styled.headers["X-Yoinkfont-Line-Height"])
+                assert os2.fsSelection & 0x80
+        reset = client.patch(settings_url, json={"revision": 1, "settings": {}})
+        assert reset.json() == {"revision": 2, "font_settings": {}}
+        restored = client.post(project + "/compile?revision=2").json()
+        assert run_next(store)
+        assert client.get(restored["status_url"]).json()["result"]["settings"] == {}
+        assert measurements(client.get(project + "/assets/ttf?revision=2").content, "o") == before
+        assert client.delete(project + "/source-image").status_code == 204
+        assert client.patch(settings_url, json={"revision": 2, "settings": {}}).status_code == 410

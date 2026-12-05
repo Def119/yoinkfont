@@ -31,7 +31,7 @@ def run_next(store: Store) -> bool:
             if extraction is None or extraction["revision"] != job["revision"]:
                 raise ValueError("Compilation was superseded by a newer edit.")
             family = f"Yoinkfont {job['project'][:12]}"
-            assets, result = compile_font(mask, extraction, family)
+            assets, result = compile_font(mask, extraction, family, settings=project["font_settings"])
             result["revision"] = job["revision"]
             if project["sample"]:
                 _, annotations = sample_page(project["footers"])

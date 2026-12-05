@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .compiler import preview_glyph_metrics
+from .compiler import compile_font, preview_glyph_metrics
 from .fixture import sample_page
 from .preprocess import MAX_BYTES
 from .prompts import PROMPT_ID, expected_text, manifest
@@ -38,6 +38,20 @@ class GlyphMetrics(BaseModel):
 
 class CandidateMetrics(CandidateSelection):
     metrics: GlyphMetrics | None
+
+
+class FontSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    weight: Annotated[StrictInt, Field(ge=-24, le=32)] = 0
+    letter_spacing: Annotated[StrictInt, Field(ge=-60, le=150)] = 0
+    line_height_percent: Annotated[StrictInt, Field(ge=80, le=180)] = 100
+    slant_degrees: Annotated[StrictInt, Field(ge=-20, le=20)] = 0
+
+
+class FontSettingsEdit(BaseModel):
+    revision: Annotated[int, Field(ge=0, strict=True)]
+    settings: FontSettings
 
 
 def create_app(store: Store | None = None) -> FastAPI:
@@ -108,6 +122,46 @@ def create_app(store: Store | None = None) -> FastAPI:
         if result is None:
             raise HTTPException(409, "The extraction is not ready.")
         return public_review(result)
+
+    @app.patch("/v1/projects/{project_id}/settings")
+    def save_font_settings(project_id: str, edit: FontSettingsEdit):
+        try:
+            return database.set_font_settings(project_id, edit.revision, edit.settings.model_dump(exclude_defaults=True))
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except SourceUnavailable as exc:
+            raise HTTPException(410, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    def preview_source(project_id: str, revision: int):
+        project = lookup_project(database, project_id)
+        if project["deleted_source"] or project["expires"] <= time():
+            raise HTTPException(410, "The source photo has expired or was removed.")
+        reviewed = database.glyphs(project_id)
+        if reviewed is None:
+            raise HTTPException(409, "The extraction is not ready.")
+        if revision != project["revision"] or revision != reviewed["revision"]:
+            raise HTTPException(409, "This project has a newer edit. Reload to preview it.")
+        mask = database.asset(project_id, "mask")
+        if mask is None:
+            raise HTTPException(410, "The ink mask is no longer available.")
+        return project, reviewed, mask
+
+    @app.post("/v1/projects/{project_id}/settings/preview")
+    def preview_font_settings(project_id: str, edit: FontSettingsEdit):
+        _, reviewed, mask = preview_source(project_id, edit.revision)
+        try:
+            assets, report = compile_font(
+                mask, reviewed, settings=edit.settings.model_dump(exclude_defaults=True), formats=("woff2",),
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return Response(assets["woff2"], media_type="font/woff2", headers={
+            "X-Yoinkfont-Line-Height": str(report["line_height_units"]),
+            "X-Yoinkfont-Weight-Limited": str(len(report["weight_limited"])),
+            "X-Content-Type-Options": "nosniff",
+        })
 
     def edit_glyph(project_id: str, codepoint: int, candidate_id: str, revision: int,
                    operation: Literal["select", "exclude", "restore", "recrop", "metrics"],
@@ -188,25 +242,15 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.post("/v1/projects/{project_id}/glyphs/{codepoint}/metrics/preview")
     def preview_metrics(project_id: str, codepoint: int, adjustment: CandidateMetrics):
-        project = lookup_project(database, project_id)
-        if project["deleted_source"] or project["expires"] <= time():
-            raise HTTPException(410, "The source photo has expired or was removed.")
-        reviewed = database.glyphs(project_id)
-        if reviewed is None:
-            raise HTTPException(409, "The extraction is not ready.")
-        if adjustment.revision != reviewed["revision"]:
-            raise HTTPException(409, "This project has a newer edit. Reload to preview its metrics.")
+        project, reviewed, mask = preview_source(project_id, adjustment.revision)
         slot = next((item for item in reviewed["glyphs"] if ord(item["character"]) == codepoint), None)
         candidate = next((item for item in slot["candidates"] if item["id"] == adjustment.candidate_id),
                          None) if slot else None
         if candidate is None:
             raise HTTPException(422, "Choose an available crop from this letter slot.")
-        mask = database.asset(project_id, "mask")
-        if mask is None:
-            raise HTTPException(410, "The ink mask is no longer available.")
         metrics = adjustment.metrics.model_dump(exclude_defaults=True) if adjustment.metrics is not None else {}
         try:
-            return preview_glyph_metrics(mask, reviewed, slot["character"], candidate, metrics)
+            return preview_glyph_metrics(mask, reviewed, slot["character"], candidate, metrics, project["font_settings"])
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
