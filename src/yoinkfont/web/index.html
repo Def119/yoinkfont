@@ -41,6 +41,12 @@
         <div class="headline"><h2 id="inspect-title">Inspect run</h2><button class="secondary" id="remove" hidden>Delete project</button></div>
         <p id="status" class="status" role="status" aria-live="polite">Choose a photo or run the generated print sample.</p>
         <p id="source-retention" class="help" hidden></p>
+        <div id="inspection-controls" class="specimen-options" hidden>
+          <label class="view-label">Inspection
+            <select id="inspection-mode"><option value="reviewed">Reviewed glyphs</option><option value="automatic">Automatic extraction</option></select>
+          </label>
+          <label class="view-label"><input type="checkbox" id="inspect-word-boxes"> Word boxes</label>
+        </div>
         <div class="panes">
           <article>
             <div class="headline"><h3>Source page</h3>
@@ -48,18 +54,27 @@
             </div>
             <div class="paper"><img id="source" src="/v1/sample" alt="Generated print sample">
               <p id="source-empty" hidden>The source photo is unavailable.</p>
+              <div id="source-word-boxes" class="word-boxes" aria-hidden="true" hidden></div>
               <span id="source-box" class="box" hidden></span><span id="source-baseline" class="baseline" hidden></span>
               <span id="source-cut" class="cut-guide" aria-hidden="true" hidden></span></div>
           </article>
           <article>
             <div class="headline"><h3>Ink mask</h3><span id="dimensions"></span></div>
             <div class="paper"><p id="mask-empty">The processed ink will appear here.</p>
-              <img id="mask" alt="Extracted ink mask" hidden><span id="mask-box" class="box" hidden></span>
+              <img id="mask" alt="Extracted ink mask" hidden>
+              <div id="mask-word-boxes" class="word-boxes" aria-hidden="true" hidden></div>
+              <span id="mask-box" class="box" hidden></span>
               <span id="mask-baseline" class="baseline" hidden></span>
               <span id="mask-cut" class="cut-guide" aria-hidden="true" hidden></span></div>
           </article>
         </div>
         <dl id="timings" class="timings" hidden></dl>
+        <details id="run-details" hidden><summary>Run details</summary>
+          <dl id="run-metadata" class="timings"></dl>
+          <h3>Extraction parameters</h3>
+          <dl id="run-parameters" class="timings"></dl>
+          <p id="run-parameters-empty" class="help">Parameters were not recorded for this run.</p>
+        </details>
         <details id="matches" hidden><summary>Prompt matches and letters</summary>
           <p id="coverage"></p>
           <h3>Detected lines</h3>
@@ -77,8 +92,14 @@
             </div>
           </div>
           <p id="selection" class="help" aria-live="polite"></p>
+          <p id="selection-geometry" class="help" hidden></p>
           <div id="candidates" class="tokens" aria-label="Candidate occurrences"></div>
           <canvas id="crop" role="img" aria-label="Magnified ink crop" hidden></canvas>
+          <details id="inspection-outline" hidden><summary>Glyph outline</summary>
+            <canvas id="inspection-outline-canvas" width="384" height="240" role="img"
+              aria-label="Glyph outline with baseline and advance guides" hidden></canvas>
+            <p id="inspection-outline-status" class="help" role="status"></p>
+          </details>
           <div class="actions" id="joined-actions" hidden>
             <button id="keep-joined" class="secondary" type="button"></button>
           </div>

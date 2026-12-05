@@ -10,6 +10,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from . import __version__
 from .alternates import contextual_crops
 from .compiler import compile_automatic_woff2, compile_font, font_line_height, preview_glyph_metrics
 from .fixture import sample_page
@@ -89,7 +90,7 @@ class FontSettingsPreview(FontSettingsEdit):
 
 
 def create_app(store: Store | None = None) -> FastAPI:
-    app = FastAPI(title="Yoinkfont", version="0.1.0")
+    app = FastAPI(title="Yoinkfont", version=__version__)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
     database = store if store is not None else Store.local()
     web = Path(__file__).with_name("web")
@@ -319,6 +320,27 @@ def create_app(store: Store | None = None) -> FastAPI:
         metrics = adjustment.metrics.model_dump(exclude_defaults=True) if adjustment.metrics is not None else {}
         try:
             return preview_glyph_metrics(mask, reviewed, slot["character"], candidate, metrics, project["font_settings"])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/v1/projects/{project_id}/glyphs/{codepoint}/outline")
+    def inspect_outline(project_id: str, codepoint: int, candidate_id: Annotated[str, Query(min_length=1)],
+                        revision: Annotated[int, Query(ge=0)], automatic: bool = False):
+        project, reviewed, mask = preview_source(project_id, revision)
+        extraction = database.automatic_extraction(project_id) if automatic else reviewed
+        if extraction is None:
+            raise HTTPException(409, "The automatic extraction is unavailable.")
+        slot = next((item for item in extraction["glyphs"] if ord(item["character"]) == codepoint), None)
+        candidate = None
+        if slot:
+            candidates = (*slot["candidates"], *slot.get("excluded_candidates", ()))
+            candidate = next((item for item in candidates if item["id"] == candidate_id), None)
+        if candidate is None:
+            raise HTTPException(404, "This crop is unavailable in the selected inspection view.")
+        settings = {} if automatic else project["font_settings"]
+        try:
+            return preview_glyph_metrics(mask, extraction, slot["character"], candidate,
+                                         candidate.get("metrics", {}), settings)["draft"]
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 

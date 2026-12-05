@@ -58,6 +58,11 @@ button:hover:not(:disabled), .download:hover { text-decoration: underline; }
 .paper img { display: block; width: 100%; }
 .paper p { min-height: 96px; align-content: center; padding: 16px; margin: 0; }
 .box { position: absolute; border: 2px solid var(--accent); pointer-events: none; }
+.word-boxes { position: absolute; inset: 0; pointer-events: none; }
+.word-box { position: absolute; border: 1px solid var(--accent); }
+.word-box.needs-review { border-color: var(--negative); border-style: dashed; }
+#inspection-controls { margin: 0 0 12px; }
+#run-details { margin-bottom: 12px; }
 .baseline { position: absolute; border-bottom: 1px dashed var(--accent); pointer-events: none; }
 .cut-guide { position: absolute; border-left: 2px dashed var(--negative); transform: translateX(-50%); pointer-events: none; }
 #crop { max-width: 100%; border: 1px solid var(--border); margin-bottom: 10px; }
@@ -70,10 +75,12 @@ button:hover:not(:disabled), .download:hover { text-decoration: underline; }
 #crop-fields legend, #metric-fields legend, #replacement-fields legend, #font-settings-fields legend { font-weight: 600; margin-bottom: 8px; }
 .crop-edges { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .metrics-layout { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px; }
-#glyph-metrics-preview, #replacement-outline, #glyph-drawing {
+#glyph-metrics-preview, #replacement-outline, #inspection-outline-canvas, #glyph-drawing {
   display: block; width: 100%; height: auto; background: var(--sheet); border: 1px solid var(--border);
 }
 #replacement-outline { max-width: 384px; margin-bottom: 10px; }
+#inspection-outline { margin: 0 0 12px; }
+#inspection-outline-canvas { max-width: 384px; margin-top: 8px; }
 #glyph-drawing { touch-action: none; cursor: crosshair; }
 #replacement-method { max-width: 100%; margin-bottom: 12px; }
 #replacement-image-preview { display: block; max-width: 100%; max-height: 160px; margin-top: 10px; }

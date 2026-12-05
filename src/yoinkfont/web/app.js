@@ -1,6 +1,7 @@
 import {drawMetricsPreview} from "./metrics-preview.js";
 import {createGlyphDrawing} from "./glyph-drawing.js";
 import {createFontSettingsEditor} from "./font-settings.js";
+import {positionBox, renderRunDetails, showWordBoxes} from "./run-inspection.js";
 
 const el = (id) => document.getElementById(id);
 let prompt;
@@ -16,6 +17,8 @@ let revision = 0;
 let inspectedCrop;
 let inspectedSlot;
 let inspectedJoin;
+let inspectedRegion;
+let outlineRequest;
 let replacementImageUrl;
 let replacementPreviewRequest;
 let savingCrop = false;
@@ -40,6 +43,7 @@ const fontSettings = createFontSettingsEditor(() => ({project, revision}), saveF
 function disableCropActions(disabled) {
   for (const button of el("crop-actions").querySelectorAll("button")) button.disabled = disabled;
   el("keep-joined").disabled = disabled;
+  el("inspection-mode").disabled = disabled;
   el("replace-glyph").disabled = disabled;
   el("crop-fields").disabled = el("metric-fields").disabled = el("replacement-fields").disabled = disabled;
   fontSettings.setLocked(disabled);
@@ -87,6 +91,7 @@ function clearFont(message = "") {
   el("downloads").hidden = el("font-panes").hidden = true;
   el("font-status").textContent = message;
   refreshKerningExamples();
+  if (page) renderRunDetails(page, revision, prompt);
 }
 
 function reset() {
@@ -102,6 +107,7 @@ function reset() {
   el("source-retention").hidden = true;
   clearFont();
   for (const id of ["matches", "mask", "timings"]) el(id).hidden = true;
+  resetInspection();
   hideSelection();
   el("source").hidden = false;
   el("source-empty").hidden = true;
@@ -128,6 +134,7 @@ function showUnavailableSource(removed) {
   el("source-empty").hidden = el("mask-empty").hidden = false;
   el("mask-empty").textContent = "The ink mask is unavailable.";
   el("matches").hidden = el("timings").hidden = true;
+  resetInspection();
   el("dimensions").textContent = "";
   el("compile").disabled = el("view").disabled = true;
   notice(removed ? "The source photo was removed." : "The source photo has expired.");
@@ -171,6 +178,21 @@ function hidePageOverlays() {
   }
 }
 
+function resetInspection() {
+  el("inspection-controls").hidden = el("run-details").hidden = true;
+  el("inspection-mode").value = "reviewed";
+  el("inspect-word-boxes").checked = false;
+  showWordBoxes([], null, false);
+}
+
+function inspectingAutomatic() {
+  return el("inspection-mode").value === "automatic";
+}
+
+function inspectionExtraction() {
+  return inspectingAutomatic() ? page.automaticExtraction : page.extraction;
+}
+
 function hideSelection() {
   cancelMetricsPreview();
   replacementPreviewRequest?.abort();
@@ -182,6 +204,9 @@ function hideSelection() {
   cropPreview = null;
   inspectedSlot = inspectedCrop = null;
   inspectedJoin = null;
+  inspectedRegion = null;
+  outlineRequest?.abort();
+  el("selection-geometry").hidden = el("inspection-outline").hidden = true;
   el("joined-actions").hidden = el("joined-status").hidden = true;
   el("crop-actions").hidden = el("crop-editor").hidden = el("metrics-editor").hidden = true;
   el("crop").hidden = el("replacement-outline").hidden = el("replacement-actions").hidden = true;
@@ -192,13 +217,9 @@ function hideSelection() {
 }
 
 function showBox(box, description, selectedButton, {baseline, cut, magnify = false} = {}) {
-  const [left, top, right, bottom] = box;
   for (const name of ["source", "mask"]) {
     const overlay = el(name + "-box");
-    overlay.style.left = (100 * left / page.width) + "%";
-    overlay.style.top = (100 * top / page.height) + "%";
-    overlay.style.width = (100 * (right - left) / page.width) + "%";
-    overlay.style.height = (100 * (bottom - top) / page.height) + "%";
+    positionBox(overlay, box, page);
     overlay.hidden = false;
     const guide = el(name + "-baseline");
     guide.hidden = baseline === undefined;
@@ -214,6 +235,10 @@ function showBox(box, description, selectedButton, {baseline, cut, magnify = fal
     }
   }
   el("selection").textContent = description;
+  el("selection-geometry").textContent = "Page bounds (px) " + box.join(", ") +
+    (baseline === undefined ? "" : " · Baseline row " + baseline) +
+    (cut ? " · Proposed cut column " + cut.x : "");
+  el("selection-geometry").hidden = false;
   selectedButton.parentElement.querySelectorAll("button[aria-pressed=true]").forEach(
     (button) => button.setAttribute("aria-pressed", "false"));
   selectedButton.setAttribute("aria-pressed", "true");
@@ -260,7 +285,7 @@ function inspectGlyph(slot, candidate, button) {
   cancelMetricsPreview();
   replacementPreviewRequest?.abort();
   closeReplacementEditor();
-  const words = page.extraction.words;
+  const words = inspectionExtraction().words;
   const word = words[candidate.word_id];
   const selected = candidate.id === slot.selected;
   const excluded = slot.excluded_candidates?.some((item) => item.id === candidate.id);
@@ -268,7 +293,7 @@ function inspectGlyph(slot, candidate, button) {
     ? slot.character + " · " + (candidate.replacement === "image" ? "uploaded replacement" : "drawn replacement")
     : slot.character + " in “" + word.text + "”";
   if (selected) {
-    description += " · selected for export";
+    description += inspectingAutomatic() ? " · automatically selected" : " · selected for export";
     if (candidate.review_reason) description += " · " + candidate.review_reason;
   } else if (excluded) {
     description += " · excluded crop";
@@ -292,7 +317,7 @@ function inspectGlyph(slot, candidate, button) {
   if (candidate.replacement) {
     hidePageOverlays();
     cropPreview = null;
-    el("crop").hidden = true;
+    el("crop").hidden = el("selection-geometry").hidden = true;
     el("selection").textContent = description;
     button.setAttribute("aria-pressed", "true");
     if (!excluded) showReplacementOutline(slot, candidate);
@@ -301,6 +326,9 @@ function inspectGlyph(slot, candidate, button) {
   }
   inspectedSlot = slot;
   inspectedCrop = {slot, candidate, button, description};
+  el("inspection-outline").hidden = Boolean(candidate.replacement);
+  showInspectionOutline();
+  if (inspectingAutomatic()) return;
   el("crop-actions").hidden = el("replacement-actions").hidden = false;
   el("adjust-crop").hidden = Boolean(excluded || candidate.replacement);
   el("adjust-metrics").hidden = Boolean(excluded);
@@ -310,6 +338,31 @@ function inspectGlyph(slot, candidate, button) {
     el(id).textContent = verb + (candidate.replacement ? " glyph" : " crop");
   }
   disableCropActions(savingCrop || compiling);
+}
+
+async function showInspectionOutline() {
+  outlineRequest?.abort();
+  const panel = el("inspection-outline");
+  const canvas = el("inspection-outline-canvas");
+  const status = el("inspection-outline-status");
+  canvas.hidden = true;
+  status.textContent = "";
+  if (panel.hidden || !panel.open || !inspectedCrop) return;
+  const {slot, candidate} = inspectedCrop;
+  const controller = new AbortController();
+  outlineRequest = controller;
+  status.textContent = "Tracing outline…";
+  const query = new URLSearchParams({candidate_id: candidate.id, revision, automatic: inspectingAutomatic()});
+  try {
+    const path = "/v1/projects/" + project + "/glyphs/" + slot.character.codePointAt(0) + "/outline?" + query;
+    const outline = await request(path, {signal: controller.signal});
+    if (controller.signal.aborted) return;
+    drawMetricsPreview(canvas, {draft: outline});
+    canvas.hidden = false;
+    status.textContent = "Advance " + outline.advance + " font units";
+  } catch (error) {
+    if (!controller.signal.aborted) status.textContent = error.message;
+  }
 }
 
 async function showReplacementOutline(slot, candidate) {
@@ -364,7 +417,7 @@ function showLetterSlots({glyphs, words}, ready, focusCharacter, focusCandidate)
     const slotButton = token(parent, label, !slot.selected || Boolean(status), (button) => {
       hideSelection();
       inspectedSlot = slot;
-      el("replacement-actions").hidden = false;
+      el("replacement-actions").hidden = inspectingAutomatic();
       if (!slot.selected) {
         button.setAttribute("aria-pressed", "true");
         el("selection").textContent = "No usable crop for “" + slot.character + "”.";
@@ -414,10 +467,11 @@ function showLetterSlots({glyphs, words}, ready, focusCharacter, focusCandidate)
 
 function inspectWord(word, button) {
   hideSelection();
+  inspectedRegion = {kind: "word", id: word.id};
   const cut = word.proposed_cut;
   const crop = page.joinedCrops[word.id];
   const settings = fontSettings.getSaved();
-  const kept = crop && settings.ligatures?.[crop.pair] === word.id;
+  const kept = !inspectingAutomatic() && crop && settings.ligatures?.[crop.pair] === word.id;
   let description = (word.text || "Unmatched region") + " · " + word.status;
   if (cut) {
     const offset = cut.after_index;
@@ -426,10 +480,11 @@ function inspectWord(word, button) {
   } else if (word.reason) {
     description += " · " + word.reason;
   }
+  const line = inspectionExtraction().lines.find(({box}) => box[1] <= word.box[1] && word.box[3] <= box[3]);
   showBox(crop?.box || word.box, description, button, {
-    baseline: kept ? crop.baseline : undefined, cut: kept ? undefined : cut, magnify: Boolean(cut),
+    baseline: kept ? crop.baseline : line?.baseline, cut: kept ? undefined : cut, magnify: Boolean(cut),
   });
-  if (!crop) return;
+  if (!crop || inspectingAutomatic()) return;
   const selected = new Set(page.extraction.glyphs.filter((slot) => slot.selected).map((slot) => slot.character));
   inspectedJoin = {word, button, crop, kept};
   el("keep-joined").textContent = (kept ? "Remove joined " : "Keep joined ") + crop.pair;
@@ -459,55 +514,68 @@ async function saveJoinedPair() {
   }
 }
 
-function showRun(job) {
-  page = job.result;
-  const extraction = page.extraction;
-  page.joinedCrops = extraction.joined_crops || {};
+function showRun(job, reviewed) {
+  page = {...job.result, extraction: reviewed, automaticExtraction: job.result.extraction,
+    joinedCrops: reviewed.joined_crops || {},
+    inspectionTimings: {...job.result.timings_ms, extract: job.result.extraction.elapsed_ms,
+      queue: (job.started - job.queued) * 1000}};
   el("view").value = "original";
   el("view").options[0].textContent = page.perspective_corrected || page.deskew_angle_deg
     ? "Aligned photo" : "Photo";
   showSourceView();
   el("mask").src = asset("mask");
   el("mask").hidden = el("matches").hidden = el("timings").hidden = false;
+  el("inspection-controls").hidden = el("run-details").hidden = false;
   el("mask-empty").hidden = true;
   el("view").disabled = false;
   const geometry = [page.width + " × " + page.height + " px"];
   if (page.perspective_corrected) geometry.push("Perspective corrected");
   if (page.deskew_angle_deg) geometry.push("Deskew " + page.deskew_angle_deg + "°");
   el("dimensions").textContent = geometry.join(" · ");
-  const labels = {"orientation": "Decode", "perspective": "Perspective", "lighting": "Normalize", "ink_mask": "Mask",
-    "deskew": "Deskew", "extract": "Match", "queue": "Queue"};
-  const timings = {...page.timings_ms, extract: extraction.elapsed_ms, queue: (job.started - job.queued) * 1000};
-  el("timings").replaceChildren();
-  for (const [stage, duration] of Object.entries(timings)) {
-    const row = document.createElement("div");
-    const label = document.createElement("dt");
-    const value = document.createElement("dd");
-    label.textContent = labels[stage];
-    value.textContent = Math.round(duration) + " ms";
-    row.append(label, value);
-    el("timings").append(row);
-  }
-  const characters = extraction.glyphs.filter((slot) => slot.selected).map((slot) => slot.character);
-  const ready = characters.length;
-  el("coverage").textContent = ready + " of " + extraction.glyphs.length + " character slots have candidates.";
-  el("compile").disabled = !ready;
-  fontSettings.setAvailable(characters, extraction);
+  renderRunDetails(page, revision, prompt);
+  const characters = reviewed.glyphs.filter((slot) => slot.selected).map((slot) => slot.character);
+  el("compile").disabled = !characters.length;
+  fontSettings.setAvailable(characters, reviewed);
   refreshKerningExamples();
+  renderInspection();
+  if (characters.length) {
+    const warning = reviewed.warnings[0];
+    notice(warning ? "Extraction complete with warnings. " + warning
+      : "Extraction complete. Inspect a match or compile the font.");
+  } else {
+    const mismatch = reviewed.words.length !== reviewed.expected_words.length;
+    const reason = mismatch
+      ? "Found " + reviewed.words.length + " regions for " + reviewed.expected_words.length + " expected words. "
+      : "The detected ink could not be matched to individual letters. ";
+    notice("No letter matches for this page. " + reason +
+      "Photograph the full prompt from above. For an angled shot, keep all four page corners visible against a darker background.", true);
+  }
+}
+
+function renderInspection(character, region) {
+  hideSelection();
+  const extraction = inspectionExtraction();
+  const ready = extraction.glyphs.filter((slot) => slot.selected).length;
+  el("coverage").textContent = ready + " of " + extraction.glyphs.length + " character slots have candidates.";
   for (const id of ["lines", "words", "warnings"]) el(id).replaceChildren();
   el("selection").textContent = "Choose a line, word, or letter to locate it on the page.";
+  let selectedRegion;
   extraction.lines.forEach((line, index) => {
-    const label = "Line " + (index + 1);
-    token(el("lines"), label, false, (button) => {
+    const button = token(el("lines"), "Line " + (index + 1), false, (button) => {
       hideSelection();
-      showBox(line.box, label, button, {baseline: line.baseline});
+      inspectedRegion = {kind: "line", id: index};
+      showBox(line.box, button.textContent, button, {baseline: line.baseline});
     });
+    if (region?.kind === "line" && region.id === index) selectedRegion = button;
   });
   for (const word of extraction.words) {
-    token(el("words"), word.text ?? "Region " + (word.id + 1), word.status !== "proposed",
+    const button = token(el("words"), word.text ?? "Region " + (word.id + 1), word.status !== "proposed",
       (button) => inspectWord(word, button));
+    if (region?.kind === "word" && region.id === word.id) selectedRegion = button;
   }
-  showLetterSlots(extraction, ready);
+  showLetterSlots(extraction, ready, character);
+  selectedRegion?.click();
+  showWordBoxes(extraction.words, page, el("inspect-word-boxes").checked);
   if (extraction.warnings.length) {
     const heading = document.createElement("h3");
     heading.textContent = "Automatic extraction notes";
@@ -517,18 +585,6 @@ function showRun(job) {
     const paragraph = document.createElement("p");
     paragraph.textContent = warning;
     el("warnings").append(paragraph);
-  }
-  if (ready) {
-    const warning = extraction.warnings[0];
-    notice(warning ? "Extraction complete with warnings. " + warning
-      : "Extraction complete. Inspect a match or compile the font.");
-  } else {
-    const mismatch = extraction.words.length !== extraction.expected_words.length;
-    const reason = mismatch
-      ? "Found " + extraction.words.length + " regions for " + extraction.expected_words.length + " prompt words. "
-      : "The detected ink could not be matched to individual letters. ";
-    notice("No letter matches for this page. " + reason +
-      "Photograph the full prompt from above. For an angled shot, keep all four page corners visible against a darker background.", true);
   }
 }
 
@@ -598,6 +654,10 @@ async function showFont(job) {
   if (project !== activeProject || revision !== compiledRevision) return;
   clearFont();
   report = result;
+  if (page) renderRunDetails(page, revision, prompt, {
+    compile_queue: (job.started - job.queued) * 1000,
+    compile: (job.finished - job.started) * 1000,
+  });
   document.fonts.add(extracted);
   faces.push(extracted);
   el("render").style.fontFamily = '"' + extracted.family + '", sans-serif';
@@ -689,7 +749,7 @@ async function readProject() {
     if (sourceAvailable) {
       const reviewed = await request("/v1/projects/" + project + "/glyphs");
       revision = reviewed.revision;
-      if (sourceAvailable) showRun({...job, result: {...job.result, extraction: reviewed}});
+      if (sourceAvailable) showRun(job, reviewed);
     }
   }
   const compiled = state.jobs.find((job) => job.kind === "compile");
@@ -712,6 +772,7 @@ async function saveFontSettings(settings) {
       revision = edited.revision;
       if (page) page.extraction.revision = revision;
       clearFont("Adjustments saved. Compile font to update the specimen and downloads.");
+      showInspectionOutline();
     }
     return edited.font_settings;
   } finally {
@@ -1015,6 +1076,16 @@ async function start(useSample) {
 el("upload").addEventListener("submit", (event) => { event.preventDefault(); start(false); });
 el("sample").addEventListener("click", () => start(true));
 el("view").addEventListener("change", showSourceView);
+el("inspection-mode").addEventListener("change", (event) => {
+  if (page) {
+    renderInspection(inspectedSlot?.character, inspectedRegion);
+    event.currentTarget.focus({preventScroll: true});
+  }
+});
+el("inspect-word-boxes").addEventListener("change", () => {
+  if (page) showWordBoxes(inspectionExtraction().words, page, el("inspect-word-boxes").checked);
+});
+el("inspection-outline").addEventListener("toggle", showInspectionOutline);
 el("mask").addEventListener("load", drawCrop);
 el("keep-joined").addEventListener("click", saveJoinedPair);
 el("adjust-crop").addEventListener("click", prepareCropEditor);

@@ -10,6 +10,10 @@ from .ranking import select_glyph_candidates
 from .strokes import group_detached_strokes
 
 
+MIN_WORD_GAP = 7
+WORD_GAP_HEIGHT_RATIO = .47
+
+
 def runs(occupied: np.ndarray) -> list[tuple[int, int]]:
     edges = np.flatnonzero(np.diff(np.pad(occupied.astype(np.int8), 1)))
     return list(zip(edges[::2].tolist(), edges[1::2].tolist()))
@@ -157,7 +161,7 @@ def extract_page(mask_png: bytes, text: str) -> dict:
         if not strip.any():
             continue
         columns = runs(strip.any(axis=0))
-        word_gap_limit = max(7, round(height * 0.47))
+        word_gap_limit = max(MIN_WORD_GAP, round(height * WORD_GAP_HEIGHT_RATIO))
         word_spans = merge_runs(columns, word_gap_limit)
         column_spans.append(columns)
         word_gap_limits.append(word_gap_limit)
@@ -288,5 +292,6 @@ def extract_page(mask_png: bytes, text: str) -> dict:
         "expected_words": expected,
         "glyphs": glyphs,
         "warnings": warnings,
+        "matching_parameters": {"min_word_gap_px": MIN_WORD_GAP, "word_gap_line_height_ratio": WORD_GAP_HEIGHT_RATIO},
         "elapsed_ms": round((perf_counter() - started) * 1000, 1),
     }

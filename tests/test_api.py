@@ -10,10 +10,12 @@ from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw
 
+from yoinkfont import __version__
 from yoinkfont.api import create_app
 from yoinkfont.fixture import sample_page
 from yoinkfont.kerning import DEFAULT_KERNING_BUNDLES
 from yoinkfont.preprocess import png
+from yoinkfont.prompts import PROMPT_ID
 from yoinkfont.store import Store
 from yoinkfont.worker import run_next
 from test_core import alternate_x_fixture, damaged_x_fixture, quick_join_fixture
@@ -161,6 +163,44 @@ def test_automatic_comparison_survives_a_first_compile_after_review(tmp_path):
         assert client.get(base + "/assets/woff2").content == reviewed
         assert client.delete(base).status_code == 204
         assert client.get(compare).status_code == 404
+
+
+def test_run_inspection_preserves_original_outline_and_extraction_metadata(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        payload = client.get("/v1/sample").content
+        created = client.post("/v1/projects", files={"image": ("page.png", payload, "image/png")}).json()
+        assert run_next(store)
+        job = client.get(created["status_url"]).json()
+        result = job["result"]
+        assert result["engine_version"] == __version__
+        assert result["prompt_id"] == PROMPT_ID
+        assert result["preprocessing_parameters"]["min_local_contrast"] > 0
+        assert result["extraction"]["matching_parameters"]["min_word_gap_px"] > 0
+        assert result["timings_ms"]["encode"] >= 0
+
+        base = "/v1/projects/" + created["project_id"]
+        slot = next(slot for slot in result["extraction"]["glyphs"] if slot["character"] == "x")
+        glyph = base + "/glyphs/120"
+        params = {"candidate_id": slot["selected"], "revision": 0}
+        first = client.get(glyph + "/outline", params=params)
+        assert first.status_code == 200
+        assert first.headers["cache-control"] == "no-store"
+        original = first.json()
+        saved = client.patch(glyph + "/metrics", json={**params, "metrics": {"baseline_shift": 40}})
+        assert saved.json()["revision"] == 1
+        assert client.get(glyph + "/outline", params=params).status_code == 409
+        params["revision"] = 1
+        after = client.get(glyph + "/outline", params=params).json()
+        before = client.get(glyph + "/outline", params={**params, "automatic": True}).json()
+        assert original == before
+        assert after["bounds"][1] - before["bounds"][1] == 40
+        assert after["advance"] == before["advance"]
+        assert client.get(glyph + "/outline", params={**params, "candidate_id": "unknown"}).status_code == 404
+        assert client.get(created["status_url"]).json()["result"] == result
+
+        assert client.delete(base + "/source-image").status_code == 204
+        assert client.get(glyph + "/outline", params={**params, "automatic": True}).status_code == 410
 
 
 def test_late_compile_cannot_publish_after_candidate_edit(tmp_path):

@@ -10,6 +10,13 @@ from .perspective import rectify_page
 
 MAX_BYTES = 12 * 1024 * 1024
 MAX_PIXELS = 25_000_000
+MAX_LONG_EDGE = 2200
+BACKGROUND_FILTER = 15
+LOCAL_BLUR_RADIUS = 9
+INK_LIGHTNESS_LIMIT = 220
+MIN_LOCAL_CONTRAST = 12
+MIN_INK_FRACTION = .0006
+MAX_INK_FRACTION = .40
 
 
 class ImageIssue(ValueError):
@@ -26,8 +33,8 @@ def png(image: Image.Image) -> bytes:
 
 def ink_mask(normalized: Image.Image) -> np.ndarray:
     contrast = np.asarray(normalized, dtype=np.int16)
-    local = np.asarray(normalized.filter(ImageFilter.BoxBlur(9)), dtype=np.int16)
-    return (contrast < 220) & ((local - contrast) >= 12)
+    local = np.asarray(normalized.filter(ImageFilter.BoxBlur(LOCAL_BLUR_RADIUS)), dtype=np.int16)
+    return (contrast < INK_LIGHTNESS_LIMIT) & ((local - contrast) >= MIN_LOCAL_CONTRAST)
 
 
 def estimate_deskew(mask: Image.Image) -> float:
@@ -65,7 +72,7 @@ def prepare_page(payload: bytes) -> tuple[dict[str, bytes], dict]:
             original = ImageOps.exif_transpose(upload).convert("RGB")
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise ImageIssue("Upload a readable JPEG, PNG, or WebP photo.") from exc
-    original.thumbnail((2200, 2200), Image.Resampling.LANCZOS)
+    original.thumbnail((MAX_LONG_EDGE, MAX_LONG_EDGE), Image.Resampling.LANCZOS)
     if min(original.size) < 100:
         raise ImageIssue("Move closer and take a larger photo of the full paragraph.")
     decoded = perf_counter()
@@ -73,7 +80,7 @@ def prepare_page(payload: bytes) -> tuple[dict[str, bytes], dict]:
     rectified = perf_counter()
     gray = ImageOps.grayscale(original)
     radius = max(5, min(gray.size) / 48)
-    background = np.asarray(gray.filter(ImageFilter.MaxFilter(15)).filter(
+    background = np.asarray(gray.filter(ImageFilter.MaxFilter(BACKGROUND_FILTER)).filter(
         ImageFilter.GaussianBlur(radius)), dtype=np.float32)
     raw = np.asarray(gray, dtype=np.float32)
     normalized = Image.fromarray(np.clip(255 * raw / np.maximum(background, 1), 0, 255)
@@ -81,7 +88,7 @@ def prepare_page(payload: bytes) -> tuple[dict[str, bytes], dict]:
     normalized_at = perf_counter()
     ink = ink_mask(normalized)
     fraction = float(ink.mean())
-    if fraction < 0.0006 or fraction > 0.40:
+    if fraction < MIN_INK_FRACTION or fraction > MAX_INK_FRACTION:
         raise ImageIssue("The page has too little readable ink. Use dark ink and even lighting.")
     mask = Image.fromarray(np.where(ink, 0, 255).astype(np.uint8))
     masked = perf_counter()
@@ -93,20 +100,32 @@ def prepare_page(payload: bytes) -> tuple[dict[str, bytes], dict]:
         mask = Image.fromarray(np.where(ink, 0, 255).astype(np.uint8))
         fraction = float(ink.mean())
     deskewed = perf_counter()
+    assets = {"original": png(original), "normalized": png(normalized), "mask": png(mask)}
+    encoded = perf_counter()
     return (
-        {"original": png(original), "normalized": png(normalized), "mask": png(mask)},
+        assets,
         {
             "width": original.width,
             "height": original.height,
             "ink_fraction": round(fraction, 4),
             "deskew_angle_deg": angle,
             "perspective_corrected": perspective_corrected,
+            "preprocessing_parameters": {
+                "max_long_edge_px": MAX_LONG_EDGE,
+                "background_filter_px": BACKGROUND_FILTER,
+                "background_blur_radius_px": radius,
+                "local_blur_radius_px": LOCAL_BLUR_RADIUS,
+                "ink_lightness_limit": INK_LIGHTNESS_LIMIT,
+                "min_local_contrast": MIN_LOCAL_CONTRAST,
+                "ink_fraction_limits": [MIN_INK_FRACTION, MAX_INK_FRACTION],
+            },
             "timings_ms": {
                 "orientation": round((decoded - started) * 1000, 1),
                 "perspective": round((rectified - decoded) * 1000, 1),
                 "lighting": round((normalized_at - rectified) * 1000, 1),
                 "ink_mask": round((masked - normalized_at) * 1000, 1),
                 "deskew": round((deskewed - masked) * 1000, 1),
+                "encode": round((encoded - deskewed) * 1000, 1),
             },
         },
     )
