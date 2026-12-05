@@ -807,6 +807,49 @@ def test_opt_in_capital_alignment_matches_preview_and_respects_manual_scale(tmp_
                     assert geometry(font, character) == geometry(expected, character)
 
 
+def test_contextual_suggestion_is_shape_checked_and_requires_approval(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        photo = alternate_x_fixture()
+        uploaded = client.post("/v1/projects", files={"image": ("photo.png", photo, "image/png")}).json()
+        assert run_next(store)
+        base = "/v1/projects/" + uploaded["project_id"]
+        slot = next(slot for slot in client.get(base + "/glyphs").json()["glyphs"] if slot["character"] == "x")
+        crop, = slot["alternates"]
+        metrics = client.patch(base + f"/glyphs/{ord('x')}/metrics", json={
+            "revision": 0, "candidate_id": crop, "metrics": {"left_spacing": -55},
+        })
+        assert metrics.status_code == 200
+
+        def preview(settings, pair):
+            response = client.post(base + "/settings/preview", json={
+                "revision": 1, "settings": settings, "suggest_for": pair,
+            })
+            assert response.status_code == 200
+            return response, json.loads(response.headers["X-Yoinkfont-Contextual-Suggestion"])
+
+        plain, suggestion = preview({}, "ox")
+        assert suggestion == {"pair": "ox", "candidate": crop, "reason": "gap"}
+        with TTFont(BytesIO(plain.content)) as font:
+            assert "GSUB" not in font
+        assert "contextual_alternates" not in client.get(base).json()["font_settings"]
+        assert preview({}, "Tx")[1] is None
+        assert preview({"kerning": {"ox": -160}}, "ox")[1] is None
+
+        settings = {"contextual_alternates": {"ox": crop}}
+        applied, suggestion = preview(settings, "ox")
+        assert suggestion is None
+        assert json.loads(applied.headers["X-Yoinkfont-Contextual-Alternates"]) == {"ox": crop}
+        saved = client.patch(base + "/settings", json={"revision": 1, "settings": settings}).json()
+        assert saved["revision"] == 2
+        queued = client.post(base + "/compile?revision=2").json()
+        assert run_next(store)
+        assert client.get(queued["status_url"]).json()["result"]["contextual_alternates"] == {"ox": crop}
+        for ext in ("ttf", "woff2"):
+            with TTFont(BytesIO(client.get(base + "/assets/" + ext).content)) as font:
+                assert [record.FeatureTag for record in font["GSUB"].table.FeatureList.FeatureRecord] == ["calt"]
+
+
 def test_reviewed_join_exports_a_reversible_ligature(tmp_path):
     store = Store(tmp_path)
     with TestClient(create_app(store)) as client:

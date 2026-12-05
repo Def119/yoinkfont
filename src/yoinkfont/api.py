@@ -84,6 +84,10 @@ class FontSettingsEdit(BaseModel):
     settings: FontSettings
 
 
+class FontSettingsPreview(FontSettingsEdit):
+    suggest_for: ContextPair | None = None
+
+
 def create_app(store: Store | None = None) -> FastAPI:
     app = FastAPI(title="Yoinkfont", version="0.1.0")
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
@@ -204,14 +208,14 @@ def create_app(store: Store | None = None) -> FastAPI:
                 raise HTTPException(422, f"Choose a detected join for “{pair}” with both letters available separately.")
 
     @app.post("/v1/projects/{project_id}/settings/preview")
-    def preview_font_settings(project_id: str, edit: FontSettingsEdit):
+    def preview_font_settings(project_id: str, edit: FontSettingsPreview):
         project, reviewed, mask = preview_source(project_id, edit.revision)
         check_contextual_choices(project, reviewed, edit.settings.contextual_alternates)
         check_ligature_choices(project, reviewed, mask, edit.settings.ligatures)
         settings = inherit_kerning_bundles(edit.settings.model_dump(exclude_defaults=True), project["font_settings"])
         try:
             assets, report = compile_font(
-                mask, reviewed, settings=settings, formats=("woff2",),
+                mask, reviewed, settings=settings, formats=("woff2",), suggest_for=edit.suggest_for,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -223,6 +227,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             "X-Yoinkfont-Kerning-Bundles": json.dumps(report["kerning_bundles"], separators=(",", ":")),
             "X-Yoinkfont-Cap-Alignment": json.dumps(report["cap_alignment"], separators=(",", ":")),
             "X-Yoinkfont-Contextual-Alternates": json.dumps(report["contextual_alternates"], separators=(",", ":")),
+            "X-Yoinkfont-Contextual-Suggestion": json.dumps(report["contextual_suggestion"], separators=(",", ":")),
             "X-Content-Type-Options": "nosniff",
         })
 

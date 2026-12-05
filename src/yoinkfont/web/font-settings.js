@@ -192,6 +192,7 @@ export function createFontSettingsEditor(getProject, saveSettings) {
   function schedule(delay = 120) {
     abortPreview();
     previewCurrent = false;
+    contextual.clearSuggestion();
     save.disabled = true;
     resetBundle.disabled = bundleAmount.valueAsNumber === defaults[bundleLetter.value];
     const settings = read();
@@ -202,6 +203,7 @@ export function createFontSettingsEditor(getProject, saveSettings) {
       return;
     }
     const {project, revision} = getProject();
+    const suggest_for = contextual.pairToCheck();
     const controller = new AbortController();
     pending = controller;
     notice("Updating preview…");
@@ -211,7 +213,7 @@ export function createFontSettingsEditor(getProject, saveSettings) {
       try {
         const response = await fetch("/v1/projects/" + project + "/settings/preview", {
           method: "POST", headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({revision, settings}), signal: controller.signal,
+          body: JSON.stringify({revision, settings, suggest_for}), signal: controller.signal,
         });
         if (!response.ok) {
           const data = await response.json().catch(() => ({}));
@@ -232,7 +234,8 @@ export function createFontSettingsEditor(getProject, saveSettings) {
         bundleKerning = JSON.parse(response.headers.get("X-Yoinkfont-Kerning-Bundles") || "{}");
         const caps = JSON.parse(response.headers.get("X-Yoinkfont-Cap-Alignment") || "{}");
         contextual.preview(draft.style.fontFamily,
-          JSON.parse(response.headers.get("X-Yoinkfont-Contextual-Alternates") || "{}"));
+          JSON.parse(response.headers.get("X-Yoinkfont-Contextual-Alternates") || "{}"), suggest_for,
+          JSON.parse(response.headers.get("X-Yoinkfont-Contextual-Suggestion") || "null"));
         if (settings.align_capitals) {
           capStatus.textContent = caps.guide
             ? (settings.cap_height_units === null ? "Estimated guide " : "Guide ") + caps.guide + " units." +
