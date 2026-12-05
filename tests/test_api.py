@@ -620,3 +620,80 @@ def test_font_settings_preview_matches_exports_and_saves_a_revision(tmp_path):
         assert measurements(client.get(project + "/assets/ttf?revision=2").content, "o") == before
         assert client.delete(project + "/source-image").status_code == 204
         assert client.patch(settings_url, json={"revision": 2, "settings": {}}).status_code == 410
+
+
+def test_pair_kerning_previews_exports_and_resets_independently(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        image = client.get("/v1/sample").content
+        upload = client.post("/v1/projects", files={"image": ("page.png", image, "image/png")}).json()
+        assert run_next(store)
+        project = "/v1/projects/" + upload["project_id"]
+        settings_url = project + "/settings"
+        state = client.get(project).json()
+
+        def compile_revision(revision):
+            queued = client.post(project + "/compile", params={"revision": revision}).json()
+            assert run_next(store)
+            job = client.get(queued["status_url"]).json()
+            assert job["status"] == "succeeded", job["error"]
+            return job["result"]
+
+        def pairs(font):
+            if "GPOS" not in font:
+                return {}
+            cmap = {name: chr(codepoint) for codepoint, name in font.getBestCmap().items()}
+            table = font["GPOS"].table
+            features = table.FeatureList.FeatureRecord
+            assert [feature.FeatureTag for feature in features] == ["kern"]
+            result = {}
+            for index in features[0].Feature.LookupListIndex:
+                lookup = table.LookupList.Lookup[index]
+                assert lookup.LookupType == 2
+                for subtable in lookup.SubTable:
+                    assert subtable.Format == 1
+                    assert subtable.ValueFormat1 == 4 and subtable.ValueFormat2 == 0
+                    for left, pair_set in zip(subtable.Coverage.glyphs, subtable.PairSet, strict=True):
+                        for entry in pair_set.PairValueRecord:
+                            result[cmap[left] + cmap[entry.SecondGlyph]] = entry.Value1.XAdvance
+            return result
+
+        def geometry(font, character):
+            name = font.getBestCmap()[ord(character)]
+            glyph = font["glyf"][name]
+            return glyph.getCoordinates(font["glyf"])[0], font["hmtx"][name]
+
+        for invalid in ({"T": -80}, {"T ": -80}, {"To": -201}, {"To": "-80"}):
+            result = client.patch(settings_url, json={"revision": 0, "settings": {"kerning": invalid}})
+            assert result.status_code == 422
+        settings = {"letter_spacing": 24, "kerning": {"To": -80, "aj": 35, "Zq": 30, "oo": 0}}
+        draft = client.post(settings_url + "/preview", json={"revision": 0, "settings": settings})
+        assert draft.status_code == 200
+        assert json.loads(draft.headers["X-Yoinkfont-Kerning"]) == {"To": -80, "aj": 35}
+        assert client.get(project).json() == state
+        neutral = client.post(settings_url + "/preview", json={"revision": 0, "settings": {"letter_spacing": 24}})
+        with TTFont(BytesIO(draft.content)) as preview, TTFont(BytesIO(neutral.content)) as baseline:
+            assert pairs(preview) == {"To": -80, "aj": 35}
+            assert pairs(baseline) == {}
+            for character in "Toaj":
+                assert geometry(preview, character) == geometry(baseline, character)
+
+        saved = client.patch(settings_url, json={"revision": 0, "settings": settings})
+        stored = saved.json()["font_settings"]
+        assert saved.json()["revision"] == 1
+        assert stored["kerning"] == {"To": -80, "aj": 35, "Zq": 30}
+        assert client.get(project).json()["font_settings"] == stored
+        assert client.patch(settings_url, json={"revision": 0, "settings": settings}).status_code == 409
+        assert compile_revision(1)["kerning"] == {"To": -80, "aj": 35}
+        for extension in ("ttf", "woff2"):
+            data = client.get(project + f"/assets/{extension}?revision=1").content
+            with TTFont(BytesIO(data)) as font:
+                assert pairs(font) == {"To": -80, "aj": 35}
+
+        reset = {**stored, "kerning": {**stored["kerning"], "To": 0}}
+        assert client.patch(settings_url, json={"revision": 1, "settings": reset}).json() == {
+            "revision": 2, "font_settings": {"letter_spacing": 24, "kerning": {"Zq": 30, "aj": 35}},
+        }
+        assert compile_revision(2)["kerning"] == {"aj": 35}
+        with TTFont(BytesIO(client.get(project + "/assets/ttf?revision=1").content)) as old:
+            assert pairs(old)["To"] == -80

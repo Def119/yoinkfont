@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from time import time
 from typing import Annotated, Literal
@@ -6,7 +7,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .compiler import compile_font, preview_glyph_metrics
@@ -40,6 +41,10 @@ class CandidateMetrics(CandidateSelection):
     metrics: GlyphMetrics | None
 
 
+KerningPair = Annotated[str, Field(min_length=2, max_length=2, pattern=r"^[!-~]{2}$")]
+KerningAmount = Annotated[StrictInt, Field(ge=-200, le=200)]
+
+
 class FontSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -47,6 +52,12 @@ class FontSettings(BaseModel):
     letter_spacing: Annotated[StrictInt, Field(ge=-60, le=150)] = 0
     line_height_percent: Annotated[StrictInt, Field(ge=80, le=180)] = 100
     slant_degrees: Annotated[StrictInt, Field(ge=-20, le=20)] = 0
+    kerning: dict[KerningPair, KerningAmount] = Field(default_factory=dict, max_length=128)
+
+    @field_validator("kerning")
+    @classmethod
+    def omit_neutral_pairs(cls, pairs):
+        return {pair: amount for pair, amount in pairs.items() if amount}
 
 
 class FontSettingsEdit(BaseModel):
@@ -160,6 +171,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         return Response(assets["woff2"], media_type="font/woff2", headers={
             "X-Yoinkfont-Line-Height": str(report["line_height_units"]),
             "X-Yoinkfont-Weight-Limited": str(len(report["weight_limited"])),
+            "X-Yoinkfont-Kerning": json.dumps(report["kerning"], separators=(",", ":")),
             "X-Content-Type-Options": "nosniff",
         })
 

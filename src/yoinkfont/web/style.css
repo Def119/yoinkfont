@@ -100,6 +100,18 @@ summary { cursor: pointer; margin-top: 12px; }
 .font-units { margin: 8px 0 0; }
 #font-draft { background: var(--sheet); border: 1px solid var(--border); margin-bottom: 8px; }
 #font-draft-status { margin: 0; }
+#kerning-tools { border-top: 1px solid var(--border); margin-top: 12px; }
+#kerning-tools summary { font-weight: 600; }
+.pair-layout { margin-top: 12px; }
+.pair-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.pair-fields select { width: 100%; font-size: inherit; }
+#kern-pairs { margin: 0; }
+.pair-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.pair-sample { background: var(--sheet); border: 1px solid var(--border); margin-bottom: 8px;
+  font-size: 44px; line-height: 1.8; white-space: nowrap; overflow-x: auto; }
+#kern-off { font-kerning: none; }
+#kern-on, #font-draft { font-kerning: normal; }
+#kern-applied { margin: 0; }
 #font-panes { margin-top: 12px; }
 .view-label { color: var(--muted); }
 @media (max-width: 850px) {

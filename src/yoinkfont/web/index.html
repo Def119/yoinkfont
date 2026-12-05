@@ -195,11 +195,6 @@ Today felt extra warm.</textarea>
                   <label>Slant (°) <input name="slant_degrees" type="number" min="-20" max="20" step="1" value="0" required></label>
                 </div>
                 <p class="help font-units">Weight and spacing use font units. Positive slant leans right.</p>
-                <div class="actions">
-                  <button id="save-font-settings" type="submit" disabled>Save adjustments</button>
-                  <button id="cancel-font-settings" class="secondary" type="button">Cancel</button>
-                  <button id="reset-font-settings" class="secondary" type="button">Restore defaults</button>
-                </div>
               </div>
               <div>
                 <h3>Live draft</h3>
@@ -207,10 +202,47 @@ Today felt extra warm.</textarea>
                 <p id="font-draft-status" class="help" role="status"></p>
               </div>
             </div>
+            <details id="kerning-tools" hidden>
+              <summary>Pair kerning</summary>
+              <div class="metrics-layout pair-layout">
+                <div>
+                  <div class="metric-inputs pair-fields">
+                    <label>First letter <select id="kern-left"></select></label>
+                    <label>Second letter <select id="kern-right"></select></label>
+                    <label>Adjustment <input id="kern-amount" type="number" min="-200" max="200" step="1"
+                      value="0" required aria-describedby="kern-help"></label>
+                  </div>
+                  <p id="kern-help" class="help font-units">Negative values move the letters closer. Adjustments use font units.</p>
+                  <div class="actions">
+                    <button id="reset-kern-pair" class="secondary" type="button" disabled>Reset pair</button>
+                    <div id="kern-pairs" class="tokens" aria-label="Adjusted pairs" hidden></div>
+                  </div>
+                </div>
+                <div id="kern-comparison" hidden>
+                  <div class="pair-comparison">
+                    <div><h3>Kerning off</h3><p id="kern-off" class="specimen pair-sample"></p></div>
+                    <div><h3>Kerning on</h3><p id="kern-on" class="specimen pair-sample"></p></div>
+                  </div>
+                  <p id="kern-applied" class="help" role="status"></p>
+                </div>
+              </div>
+            </details>
+            <div class="actions">
+              <button id="save-font-settings" type="submit" disabled>Save adjustments</button>
+              <button id="cancel-font-settings" class="secondary" type="button">Cancel</button>
+              <button id="reset-font-settings" class="secondary" type="button">Restore defaults</button>
+            </div>
           </fieldset>
         </form>
         <div class="panes" id="font-panes" hidden>
-          <article><h3>Extracted font</h3><p id="render" class="specimen"></p></article>
+          <article>
+            <div class="headline"><h3>Extracted font</h3>
+              <label id="specimen-kerning-control" class="view-label" hidden>
+                <input id="specimen-kerning" type="checkbox" checked> Kerning
+              </label>
+            </div>
+            <p id="render" class="specimen"></p>
+          </article>
           <article id="reference-panel" hidden><h3>Reference crops</h3><p id="reference" class="specimen"></p></article>
         </div>
         <p id="font-status" role="status"></p>

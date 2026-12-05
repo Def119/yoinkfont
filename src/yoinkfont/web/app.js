@@ -73,8 +73,9 @@ function reset() {
   page = null;
   revision = 0;
   sourceAvailable = false;
-  fontSettings.setAvailable(false);
+  fontSettings.setAvailable([]);
   fontSettings.setSaved({});
+  el("specimen-kerning").checked = true;
   clearTimeout(sourceExpiryTimer);
   el("source-retention").hidden = true;
   clearFont();
@@ -93,7 +94,7 @@ function reset() {
 
 function showUnavailableSource(removed) {
   sourceAvailable = false;
-  fontSettings.setAvailable(false);
+  fontSettings.setAvailable([]);
   page = null;
   hideSelection();
   for (const id of ["source", "mask"]) {
@@ -414,10 +415,11 @@ function showRun(job) {
     row.append(label, value);
     el("timings").append(row);
   }
-  const ready = extraction.glyphs.filter((slot) => slot.selected).length;
+  const characters = extraction.glyphs.filter((slot) => slot.selected).map((slot) => slot.character);
+  const ready = characters.length;
   el("coverage").textContent = ready + " of " + extraction.glyphs.length + " character slots have candidates.";
   el("compile").disabled = !ready;
-  fontSettings.setAvailable(ready > 0);
+  fontSettings.setAvailable(characters);
   for (const id of ["lines", "words", "warnings"]) el(id).replaceChildren();
   el("selection").textContent = "Choose a line, word, or letter to locate it on the page.";
   extraction.lines.forEach((line, index) => {
@@ -473,6 +475,7 @@ function renderText() {
     paragraph.textContent = el("text").value;
     paragraph.style.fontSize = el("size").value + "px";
   }
+  el("render").style.fontKerning = el("specimen-kerning").checked ? "normal" : "none";
   if (report) {
     const gaps = [...new Set([...el("text").value].filter(
       (char) => !/\s/.test(char) && !["extracted", "replaced"].includes(report.characters[char])))];
@@ -499,6 +502,7 @@ async function showFont(job) {
   faces.push(extracted);
   el("render").style.fontFamily = '"' + extracted.family + '", sans-serif';
   el("render").style.lineHeight = result.line_height_units ? result.line_height_units / 1000 : "";
+  el("specimen-kerning-control").hidden = !Object.keys(result.kerning || {}).length;
   el("reference-panel").hidden = true;
   if (reference) {
     document.fonts.add(reference);
@@ -735,8 +739,9 @@ function applyGlyphEdit(reviewed, character, candidate) {
   }
   if (sourceAvailable) {
     page.extraction = reviewed;
-    const count = reviewed.glyphs.filter((slot) => slot.selected).length;
-    fontSettings.setAvailable(count > 0);
+    const characters = reviewed.glyphs.filter((slot) => slot.selected).map((slot) => slot.character);
+    const count = characters.length;
+    fontSettings.setAvailable(characters);
     el("coverage").textContent = count + " of " + reviewed.glyphs.length + " character slots have candidates.";
     showLetterSlots(reviewed, count > 0, character, candidate);
   }
@@ -914,6 +919,7 @@ el("cancel-replacement").addEventListener("click", () => {
 });
 el("text").addEventListener("input", renderText);
 el("size").addEventListener("change", renderText);
+el("specimen-kerning").addEventListener("change", renderText);
 el("compile").addEventListener("click", async () => {
   if (compiling || savingCrop) return;
   compiling = true;

@@ -5,6 +5,7 @@ from statistics import median
 from time import perf_counter
 from xml.etree import ElementTree
 
+from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.cu2quPen import Cu2QuPen
 from fontTools.pens.svgPathPen import SVGPathPen
@@ -146,6 +147,24 @@ def preview_glyph_metrics(mask_png: bytes, extraction: dict, character: str, can
     return {"saved": reference, "draft": draft}
 
 
+def pair_kerning(font, mapping, advances, pairs):
+    applied = {}
+    rules = []
+    for pair, adjustment in sorted(pairs.items()):
+        left, right = (mapping.get(ord(char)) for char in pair)
+        if left is None or right is None:
+            continue
+        # Keep a positive advance even if the first glyph's metrics were edited later.
+        amount = max(1 - advances[left][0], adjustment)
+        if amount:
+            applied[pair] = amount
+            rules.append(f"pos {left} {right} {amount};")
+    if rules:
+        features = "languagesystem DFLT dflt; languagesystem latn dflt; feature kern { "
+        addOpenTypeFeaturesFromString(font, features + " ".join(rules) + " } kern;")
+    return applied
+
+
 def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sample", *,
                  settings: dict | None = None, formats: tuple[str, ...] = ("ttf", "woff2")):
     started = perf_counter()
@@ -198,6 +217,7 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
     builder.setupOS2(sTypoAscender=line_ascent, sTypoDescender=line_descent, sTypoLineGap=gap,
                      usWinAscent=ascender, usWinDescent=-descender, version=4, fsSelection=0x80)
     builder.setupPost(italicAngle=-slant)
+    applied_kerning = pair_kerning(builder.font, mapping, advances, settings.get("kerning", {}))
     builder.font.recalcTimestamp = False
     assets = {}
     for extension in formats:
@@ -213,6 +233,7 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
         "family": family,
         "characters": character_status,
         "settings": settings,
+        "kerning": applied_kerning,
         "line_height_units": line_ascent - line_descent + gap,
         "weight_limited": weight_limited,
         "sizes": {ext: len(data) for ext, data in assets.items()},
