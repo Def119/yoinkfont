@@ -204,6 +204,16 @@ Today felt extra warm.</textarea>
             </div>
             <details id="kerning-tools" hidden>
               <summary>Pair kerning</summary>
+              <div id="kern-bundle" hidden>
+                <div class="bundle-controls">
+                  <label for="t-kerning">T bundle (units)</label>
+                  <input id="t-kerning" name="t_kerning" type="number" min="-200" max="200" step="1" value="0"
+                    required aria-describedby="kern-bundle-help">
+                  <button id="reset-kern-bundle" class="secondary" type="button">Reset bundle</button>
+                </div>
+                <p id="kern-bundle-help" class="help">The bundle checks rounded letters after T for clearance. Use 0 to turn it off.</p>
+                <div id="kern-bundle-pairs" class="tokens" aria-label="T bundle pair values"></div>
+              </div>
               <div class="metrics-layout pair-layout">
                 <div>
                   <div class="metric-inputs pair-fields">
@@ -212,7 +222,7 @@ Today felt extra warm.</textarea>
                     <label>Adjustment <input id="kern-amount" type="number" min="-200" max="200" step="1"
                       value="0" required aria-describedby="kern-help"></label>
                   </div>
-                  <p id="kern-help" class="help font-units">Negative values move the letters closer. Adjustments use font units.</p>
+                  <p id="kern-help" class="help font-units">Negative units move letters closer. Reset pair restores the bundle value.</p>
                   <div class="actions">
                     <button id="reset-kern-pair" class="secondary" type="button" disabled>Reset pair</button>
                     <div id="kern-pairs" class="tokens" aria-label="Adjusted pairs" hidden></div>

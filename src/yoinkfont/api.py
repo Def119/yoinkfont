@@ -12,6 +12,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .compiler import compile_font, preview_glyph_metrics
 from .fixture import sample_page
+from .kerning import T_BUNDLE_PAIRS, inherit_t_kerning
 from .preprocess import MAX_BYTES
 from .prompts import PROMPT_ID, expected_text, manifest
 from .replacement import DRAWING_BYTES, IMAGE_BYTES, drawing_ink, image_ink, replacement_vector
@@ -52,12 +53,13 @@ class FontSettings(BaseModel):
     letter_spacing: Annotated[StrictInt, Field(ge=-60, le=150)] = 0
     line_height_percent: Annotated[StrictInt, Field(ge=80, le=180)] = 100
     slant_degrees: Annotated[StrictInt, Field(ge=-20, le=20)] = 0
+    t_kerning: KerningAmount | None = None
     kerning: dict[KerningPair, KerningAmount] = Field(default_factory=dict, max_length=128)
 
     @field_validator("kerning")
     @classmethod
     def omit_neutral_pairs(cls, pairs):
-        return {pair: amount for pair, amount in pairs.items() if amount}
+        return {pair: amount for pair, amount in pairs.items() if amount or pair in T_BUNDLE_PAIRS}
 
 
 class FontSettingsEdit(BaseModel):
@@ -161,10 +163,11 @@ def create_app(store: Store | None = None) -> FastAPI:
 
     @app.post("/v1/projects/{project_id}/settings/preview")
     def preview_font_settings(project_id: str, edit: FontSettingsEdit):
-        _, reviewed, mask = preview_source(project_id, edit.revision)
+        project, reviewed, mask = preview_source(project_id, edit.revision)
+        settings = inherit_t_kerning(edit.settings.model_dump(exclude_defaults=True), project["font_settings"])
         try:
             assets, report = compile_font(
-                mask, reviewed, settings=edit.settings.model_dump(exclude_defaults=True), formats=("woff2",),
+                mask, reviewed, settings=settings, formats=("woff2",),
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
@@ -172,6 +175,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             "X-Yoinkfont-Line-Height": str(report["line_height_units"]),
             "X-Yoinkfont-Weight-Limited": str(len(report["weight_limited"])),
             "X-Yoinkfont-Kerning": json.dumps(report["kerning"], separators=(",", ":")),
+            "X-Yoinkfont-Kerning-Bundle": json.dumps(report["kerning_bundle"], separators=(",", ":")),
             "X-Content-Type-Options": "nosniff",
         })
 

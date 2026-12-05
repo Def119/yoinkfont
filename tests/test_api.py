@@ -542,7 +542,8 @@ def test_font_settings_preview_matches_exports_and_saves_a_revision(tmp_path):
         project = "/v1/projects/" + upload["project_id"]
         settings_url = project + "/settings"
         original = client.get(project + "/glyphs").json()
-        assert client.get(project).json()["font_settings"] == {}
+        defaults = {"t_kerning": -80}
+        assert client.get(project).json()["font_settings"] == defaults
 
         def preview(settings):
             response = client.post(settings_url + "/preview", json={"revision": 0, "settings": settings})
@@ -588,18 +589,19 @@ def test_font_settings_preview_matches_exports_and_saves_a_revision(tmp_path):
         claimed = store.claim()
         assert claimed["id"] == stale["job_id"]
         saved = client.patch(settings_url, json={"revision": 0, "settings": settings})
-        assert saved.json() == {"revision": 1, "font_settings": settings}
+        persisted = {**settings, **defaults}
+        assert saved.json() == {"revision": 1, "font_settings": persisted}
         assert client.get(stale["status_url"]).json()["status"] == "failed"
         assert client.patch(settings_url, json={"revision": 0, "settings": {}}).status_code == 409
         assert client.post(settings_url + "/preview", json={"revision": 0, "settings": {}}).status_code == 409
         assert client.patch(settings_url, json={"revision": 1, "settings": settings}).json() == saved.json()
-        assert client.get(project).json()["font_settings"] == settings
+        assert client.get(project).json()["font_settings"] == persisted
         assert client.get(project + "/glyphs").json()["glyphs"] == original["glyphs"]
 
         queued = client.post(project + "/compile?revision=1").json()
         assert run_next(store)
         report = client.get(queued["status_url"]).json()["result"]
-        assert report["settings"] == settings
+        assert report["settings"] == persisted
         for extension in ("ttf", "woff2"):
             content = client.get(project + f"/assets/{extension}?revision=1").content
             for character in ("o", "q", "i", " "):
@@ -613,16 +615,16 @@ def test_font_settings_preview_matches_exports_and_saves_a_revision(tmp_path):
                 assert hhea.ascent - hhea.descent + hhea.lineGap == int(styled.headers["X-Yoinkfont-Line-Height"])
                 assert os2.fsSelection & 0x80
         reset = client.patch(settings_url, json={"revision": 1, "settings": {}})
-        assert reset.json() == {"revision": 2, "font_settings": {}}
+        assert reset.json() == {"revision": 2, "font_settings": defaults}
         restored = client.post(project + "/compile?revision=2").json()
         assert run_next(store)
-        assert client.get(restored["status_url"]).json()["result"]["settings"] == {}
+        assert client.get(restored["status_url"]).json()["result"]["settings"] == defaults
         assert measurements(client.get(project + "/assets/ttf?revision=2").content, "o") == before
         assert client.delete(project + "/source-image").status_code == 204
         assert client.patch(settings_url, json={"revision": 2, "settings": {}}).status_code == 410
 
 
-def test_pair_kerning_previews_exports_and_resets_independently(tmp_path):
+def test_pair_kerning_previews_exports_and_overrides_the_default_bundle(tmp_path):
     store = Store(tmp_path)
     with TestClient(create_app(store)) as client:
         image = client.get("/v1/sample").content
@@ -630,7 +632,6 @@ def test_pair_kerning_previews_exports_and_resets_independently(tmp_path):
         assert run_next(store)
         project = "/v1/projects/" + upload["project_id"]
         settings_url = project + "/settings"
-        state = client.get(project).json()
 
         def compile_revision(revision):
             queued = client.post(project + "/compile", params={"revision": revision}).json()
@@ -666,14 +667,23 @@ def test_pair_kerning_previews_exports_and_resets_independently(tmp_path):
         for invalid in ({"T": -80}, {"T ": -80}, {"To": -201}, {"To": "-80"}):
             result = client.patch(settings_url, json={"revision": 0, "settings": {"kerning": invalid}})
             assert result.status_code == 422
-        settings = {"letter_spacing": 24, "kerning": {"To": -80, "aj": 35, "Zq": 30, "oo": 0}}
+        assert compile_revision(0)["kerning"]["To"] == -80
+        state = client.get(project).json()
+        settings = {"letter_spacing": 24, "kerning": {"To": -100, "aj": 35, "Zq": 30, "oo": 0}}
         draft = client.post(settings_url + "/preview", json={"revision": 0, "settings": settings})
         assert draft.status_code == 200
-        assert json.loads(draft.headers["X-Yoinkfont-Kerning"]) == {"To": -80, "aj": 35}
+        bundle = json.loads(draft.headers["X-Yoinkfont-Kerning-Bundle"])
+        assert bundle["To"] == -80
+        assert all(char not in bundle for char in ("Tb", "Tk", "Tl", "pa"))
+        automatic = {pair: amount for pair, amount in bundle.items() if amount}
+        expected = {**automatic, "To": -100, "aj": 35}
+        assert json.loads(draft.headers["X-Yoinkfont-Kerning"]) == expected
         assert client.get(project).json() == state
-        neutral = client.post(settings_url + "/preview", json={"revision": 0, "settings": {"letter_spacing": 24}})
+        neutral = client.post(settings_url + "/preview", json={
+            "revision": 0, "settings": {"letter_spacing": 24, "t_kerning": 0},
+        })
         with TTFont(BytesIO(draft.content)) as preview, TTFont(BytesIO(neutral.content)) as baseline:
-            assert pairs(preview) == {"To": -80, "aj": 35}
+            assert pairs(preview) == expected
             assert pairs(baseline) == {}
             for character in "Toaj":
                 assert geometry(preview, character) == geometry(baseline, character)
@@ -681,19 +691,25 @@ def test_pair_kerning_previews_exports_and_resets_independently(tmp_path):
         saved = client.patch(settings_url, json={"revision": 0, "settings": settings})
         stored = saved.json()["font_settings"]
         assert saved.json()["revision"] == 1
-        assert stored["kerning"] == {"To": -80, "aj": 35, "Zq": 30}
+        assert stored["kerning"] == {"To": -100, "aj": 35, "Zq": 30}
         assert client.get(project).json()["font_settings"] == stored
         assert client.patch(settings_url, json={"revision": 0, "settings": settings}).status_code == 409
-        assert compile_revision(1)["kerning"] == {"To": -80, "aj": 35}
+        assert compile_revision(1)["kerning"] == expected
         for extension in ("ttf", "woff2"):
             data = client.get(project + f"/assets/{extension}?revision=1").content
             with TTFont(BytesIO(data)) as font:
-                assert pairs(font) == {"To": -80, "aj": 35}
+                assert pairs(font) == expected
 
-        reset = {**stored, "kerning": {**stored["kerning"], "To": 0}}
-        assert client.patch(settings_url, json={"revision": 1, "settings": reset}).json() == {
-            "revision": 2, "font_settings": {"letter_spacing": 24, "kerning": {"Zq": 30, "aj": 35}},
+        override = {**stored, "t_kerning": -60, "kerning": {**stored["kerning"], "To": 0}}
+        assert client.patch(settings_url, json={"revision": 1, "settings": override}).json() == {
+            "revision": 2, "font_settings": override,
         }
-        assert compile_revision(2)["kerning"] == {"aj": 35}
+        adjusted = compile_revision(2)
+        assert adjusted["kerning_bundle"]["To"] == -60
+        assert "To" not in adjusted["kerning"]
+        assert adjusted["kerning"]["aj"] == 35
+        reset = {**override, "kerning": {"aj": 35, "Zq": 30}}
+        assert client.patch(settings_url, json={"revision": 2, "settings": reset}).json()["revision"] == 3
+        assert compile_revision(3)["kerning"]["To"] == -60
         with TTFont(BytesIO(client.get(project + "/assets/ttf?revision=1").content)) as old:
-            assert pairs(old)["To"] == -80
+            assert pairs(old)["To"] == -100

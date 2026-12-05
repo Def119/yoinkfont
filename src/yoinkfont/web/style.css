@@ -80,7 +80,7 @@ button:hover:not(:disabled), .download:hover { text-decoration: underline; }
 #metrics-readout { margin: 8px 0 0; min-height: 3em; }
 .metric-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .metric-inputs label { display: flex; flex-direction: column; justify-content: space-between; }
-.crop-edges input, .metric-inputs input {
+.crop-edges input, .metric-inputs input, #t-kerning {
   width: 100%; font: inherit; padding: 6px; border: 1px solid var(--control); border-radius: 6px;
 }
 #crop-error, #metrics-error, #replacement-error { margin: 8px 0 0; }
@@ -102,6 +102,10 @@ summary { cursor: pointer; margin-top: 12px; }
 #font-draft-status { margin: 0; }
 #kerning-tools { border-top: 1px solid var(--border); margin-top: 12px; }
 #kerning-tools summary { font-weight: 600; }
+#kern-bundle { margin-top: 12px; padding: 12px 0 4px; border-bottom: 1px solid var(--border); }
+.bundle-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
+#t-kerning { width: 86px; }
+#kern-bundle-pairs { margin-bottom: 8px; }
 .pair-layout { margin-top: 12px; }
 .pair-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .pair-fields select { width: 100%; font-size: inherit; }

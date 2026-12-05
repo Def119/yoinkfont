@@ -17,6 +17,7 @@ from PIL import Image, ImageOps
 import vtracer
 
 from .font_style import line_metrics, style_glyph
+from .kerning import t_bundle
 
 
 DEFAULT_SIDEBEARING = 35
@@ -217,7 +218,9 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
     builder.setupOS2(sTypoAscender=line_ascent, sTypoDescender=line_descent, sTypoLineGap=gap,
                      usWinAscent=ascender, usWinDescent=-descender, version=4, fsSelection=0x80)
     builder.setupPost(italicAngle=-slant)
-    applied_kerning = pair_kerning(builder.font, mapping, advances, settings.get("kerning", {}))
+    bundle = t_bundle(glyphs, mapping, advances, settings.get("t_kerning", 0))
+    pairs = {**bundle, **settings.get("kerning", {})}
+    applied_kerning = pair_kerning(builder.font, mapping, advances, pairs)
     builder.font.recalcTimestamp = False
     assets = {}
     for extension in formats:
@@ -234,6 +237,7 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
         "characters": character_status,
         "settings": settings,
         "kerning": applied_kerning,
+        "kerning_bundle": bundle,
         "line_height_units": line_ascent - line_descent + gap,
         "weight_limited": weight_limited,
         "sizes": {ext: len(data) for ext, data in assets.items()},

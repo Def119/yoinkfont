@@ -12,14 +12,20 @@ export function createFontSettingsEditor(getProject, saveSettings) {
   const amount = document.getElementById("kern-amount");
   const resetPair = document.getElementById("reset-kern-pair");
   const pairList = document.getElementById("kern-pairs");
+  const bundlePanel = document.getElementById("kern-bundle");
+  const bundleAmount = document.getElementById("t-kerning");
+  const bundleList = document.getElementById("kern-bundle-pairs");
+  const resetBundle = document.getElementById("reset-kern-bundle");
   const comparison = document.getElementById("kern-comparison");
   const samples = ["kern-off", "kern-on"].map((id) => document.getElementById(id));
   const appliedText = document.getElementById("kern-applied");
   const signed = new Intl.NumberFormat(undefined, {signDisplay: "exceptZero"});
+  const defaultBundle = -80;
   const pair = () => left.value + right.value;
   let saved = {};
   let kerning = {};
   let appliedKerning = {};
+  let bundleKerning = {};
   let previewCurrent = false;
   let available = false;
   let timer;
@@ -43,27 +49,30 @@ export function createFontSettingsEditor(getProject, saveSettings) {
   }
 
   function readPair() {
-    amount.value = kerning[pair()] ?? 0;
+    amount.value = kerning[pair()] ?? bundleKerning[pair()] ?? 0;
     updatePairList();
   }
 
+  function pairButton(key, value) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = key + " " + signed.format(value);
+    button.setAttribute("aria-pressed", String(key === pair()));
+    button.disabled = ![...left.options].some((option) => option.value === key[0]) ||
+      ![...right.options].some((option) => option.value === key[1]);
+    button.addEventListener("click", () => {
+      [left.value, right.value] = key;
+      changePair();
+      amount.focus();
+    });
+    return button;
+  }
+
   function updatePairList() {
-    resetPair.disabled = !kerning[pair()];
-    pairList.replaceChildren();
-    for (const [key, value] of Object.entries(kerning).sort(([a], [b]) => a.localeCompare(b))) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = key + " " + signed.format(value);
-      button.setAttribute("aria-pressed", String(key === pair()));
-      button.disabled = ![...left.options].some((option) => option.value === key[0]) ||
-        ![...right.options].some((option) => option.value === key[1]);
-      button.addEventListener("click", () => {
-        [left.value, right.value] = key;
-        changePair();
-        amount.focus();
-      });
-      pairList.append(button);
-    }
+    resetPair.disabled = !Object.hasOwn(kerning, pair());
+    resetBundle.disabled = bundleAmount.valueAsNumber === defaultBundle;
+    const overrides = Object.entries(kerning).sort(([a], [b]) => a.localeCompare(b));
+    pairList.replaceChildren(...overrides.map(([key, value]) => pairButton(key, value)));
     pairList.hidden = !pairList.childElementCount;
   }
 
@@ -81,18 +90,30 @@ export function createFontSettingsEditor(getProject, saveSettings) {
     if (kerningTools.hidden) return;
     const selected = pair();
     const adjustment = appliedKerning[selected] ?? 0;
+    const manual = Object.hasOwn(kerning, selected);
     for (const sample of samples) {
       sample.style.fontFamily = draft.style.fontFamily;
       sample.textContent = selected;
     }
-    appliedText.textContent = "Applied " + signed.format(adjustment) + " units." +
-      (adjustment === (kerning[selected] ?? 0) ? "" : " Limited by the available glyph metrics.");
+    let source = "";
+    if (manual) {
+      source = adjustment === kerning[selected] ? " Pair override." : " Pair override limited by glyph metrics.";
+    } else if (Object.hasOwn(bundleKerning, selected)) {
+      const requested = bundleAmount.valueAsNumber;
+      if (requested) {
+        source = adjustment === requested ? " From the T bundle." : " T bundle limited by ink clearance.";
+      }
+    } else if (selected.startsWith("T") && bundleAmount.valueAsNumber) {
+      source = " Outside the T bundle.";
+    }
+    appliedText.textContent = "Applied " + signed.format(adjustment) + " units." + source;
+    bundleList.replaceChildren(...Object.entries(bundleKerning).map(([key, value]) => pairButton(key, value)));
     comparison.hidden = false;
   }
 
   function editPair() {
     if (!amount.validity.valid) return;
-    if (amount.valueAsNumber) kerning[pair()] = amount.valueAsNumber;
+    if (amount.valueAsNumber || Object.hasOwn(bundleKerning, pair())) kerning[pair()] = amount.valueAsNumber;
     else delete kerning[pair()];
     updatePairList();
   }
@@ -112,6 +133,8 @@ export function createFontSettingsEditor(getProject, saveSettings) {
   function close() {
     abortPreview();
     previewCurrent = false;
+    bundleKerning = {};
+    bundleList.replaceChildren();
     if (face) document.fonts.delete(face);
     face = undefined;
     editor.hidden = draft.hidden = comparison.hidden = true;
@@ -122,6 +145,7 @@ export function createFontSettingsEditor(getProject, saveSettings) {
     abortPreview();
     previewCurrent = false;
     save.disabled = true;
+    resetBundle.disabled = bundleAmount.valueAsNumber === defaultBundle;
     const settings = read();
     if (!settings) {
       notice("Enter a value within each field’s range.", true);
@@ -155,6 +179,8 @@ export function createFontSettingsEditor(getProject, saveSettings) {
         const limited = Number(response.headers.get("X-Yoinkfont-Weight-Limited"));
         notice(limited ? "Weight change reduced for " + limited + (limited === 1 ? " glyph." : " glyphs.") : "");
         appliedKerning = JSON.parse(response.headers.get("X-Yoinkfont-Kerning") || "{}");
+        bundleKerning = JSON.parse(response.headers.get("X-Yoinkfont-Kerning-Bundle") || "{}");
+        readPair();
         previewCurrent = true;
         showPairComparison();
         save.disabled = sameAsSaved(settings);
@@ -186,8 +212,12 @@ export function createFontSettingsEditor(getProject, saveSettings) {
   left.addEventListener("change", changePair);
   right.addEventListener("change", changePair);
   resetPair.addEventListener("click", () => {
-    amount.value = 0;
-    editPair();
+    delete kerning[pair()];
+    readPair();
+    schedule(0);
+  });
+  resetBundle.addEventListener("click", () => {
+    bundleAmount.value = defaultBundle;
     schedule(0);
   });
   editor.addEventListener("submit", async (event) => {
@@ -207,7 +237,7 @@ export function createFontSettingsEditor(getProject, saveSettings) {
     open.focus({preventScroll: true});
   });
   document.getElementById("reset-font-settings").addEventListener("click", () => {
-    write({});
+    write({t_kerning: defaultBundle});
     schedule(0);
   });
 
@@ -220,6 +250,7 @@ export function createFontSettingsEditor(getProject, saveSettings) {
       if (!available) close();
       const choices = characters.filter((character) => /^[!-~]$/.test(character));
       kerningTools.hidden = !choices.length;
+      bundlePanel.hidden = !choices.includes("T");
       for (const [select, preferred] of [[left, "T"], [right, "o"]]) {
         const current = select.value;
         select.replaceChildren(...choices.map((value) => new Option(value, value)));

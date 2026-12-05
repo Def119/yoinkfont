@@ -3,6 +3,7 @@ from string import ascii_lowercase, ascii_uppercase
 
 import numpy as np
 import pytest
+from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw
 
@@ -10,6 +11,7 @@ from yoinkfont.alignment import align_spans
 from yoinkfont.compiler import compile_font, reference_extraction, trace_glyph
 from yoinkfont.extract import extract_page, find_line_spans, merge_runs, place_glyph_baselines, runs
 from yoinkfont.fixture import sample_page
+from yoinkfont.kerning import t_bundle
 from yoinkfont.preprocess import ImageIssue, png, prepare_page
 from yoinkfont.prompts import PARAGRAPH, coverage, expected_text
 from yoinkfont.ranking import select_glyph_candidates
@@ -149,6 +151,37 @@ def test_trace_preserves_hole_and_disconnected_ink():
     draw.rectangle((16, 1, 20, 5), fill=0)
     glyph = trace_glyph(mask, 20, 34)
     assert glyph.numberOfContours == 3
+
+
+def test_t_bundle_keeps_clearance_with_a_descender_and_a_tall_stroke():
+    def polygon(points):
+        pen = TTGlyphPen(None)
+        pen.moveTo(points[0])
+        for point in points[1:]:
+            pen.lineTo(point)
+        pen.closePath()
+        return pen.glyph()
+
+    def rectangle(left, bottom, right, top):
+        return polygon([(left, bottom), (left, top), (right, top), (right, bottom)])
+
+    glyphs = {
+        "T": polygon([(0, 710), (450, 710), (450, 620), (270, 620), (270, 0),
+                      (180, 0), (180, 620), (0, 620)]),
+        "o": rectangle(10, 0, 150, 480),
+        "a": rectangle(-25, 0, 150, 650),
+        "q": rectangle(10, -120, 150, 480),
+        "p": rectangle(-60, -120, 150, 650),
+        "b": rectangle(10, 0, 150, 710),
+    }
+    mapping = {ord(char): char for char in glyphs}
+    advances = {"T": (520, 0)}
+    assert t_bundle(glyphs, mapping, advances, -80) == {"Ta": -25, "To": -80, "Tp": 0, "Tq": -80}
+
+    # A user can widen the T spacing to clear the same stroke on recompilation.
+    advances["T"] = (560, 0)
+    assert t_bundle(glyphs, mapping, advances, -80)["Tp"] == -30
+    assert t_bundle(glyphs, mapping, advances, 0) == {"Ta": 0, "To": 0, "Tp": 0, "Tq": 0}
 
 
 def test_glyph_baselines_follow_local_ink_without_lifting_descenders():

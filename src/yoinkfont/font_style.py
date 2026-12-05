@@ -10,21 +10,30 @@ def contour_counts(path):
     return directions.count(True), directions.count(False)
 
 
+def glyph_path(glyph):
+    path = Path()
+    glyph.draw(path.getPen(), None)
+    return simplify(path, clockwise=True)
+
+
+def stroke_path(path, radius):
+    stroke = Path(path)
+    stroke.stroke(radius * 2, LineCap.ROUND_CAP, LineJoin.ROUND_JOIN, 4)
+    stroke.convertConicsToQuads(.5)
+    return stroke
+
+
 def change_weight(glyph, weight):
     """Offset the ink while retaining enclosed counters and detached marks."""
-    source = Path()
-    glyph.draw(source.getPen(), None)
     try:
-        source = simplify(source, clockwise=True)
+        source = glyph_path(glyph)
     except PathOpsError:
         return glyph, 0
     counts = contour_counts(source)
     radius = abs(weight)
     while radius:
         try:
-            stroke = Path(source)
-            stroke.stroke(radius * 2, LineCap.ROUND_CAP, LineJoin.ROUND_JOIN, 4)
-            stroke.convertConicsToQuads(.5)
+            stroke = stroke_path(source, radius)
             result = op(source, stroke, PathOp.UNION if weight > 0 else PathOp.DIFFERENCE, clockwise=True)
             if contour_counts(result) == counts:
                 pen = TTGlyphPen(None)
