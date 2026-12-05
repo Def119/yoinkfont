@@ -1,12 +1,35 @@
 """A generated print fixture with known character positions for regression tests."""
 
 from io import BytesIO
+from typing import Literal
+
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 from .prompts import expected_text
 
 
-def sample_page(footers: list[str] | None = None) -> tuple[bytes, list[dict]]:
+SampleFixture = Literal["print", "faint-dot"]
+SAMPLE_UPLOAD_NAMES: dict[str, SampleFixture] = {
+    "generated-sample.png": "print",
+    "generated-faint-dot.png": "faint-dot",
+}
+
+
+def fade_i_dot(page: Image.Image, letter: dict, paper: str) -> None:
+    left, top, right, _ = letter["box"]
+    crop = page.crop(letter["box"])
+    background = Image.new("RGB", crop.size, paper)
+    ink = ImageChops.difference(crop, background)
+    dot_height = next(row for row in range(1, crop.height)
+                      if ink.crop((0, row, crop.width, row + 1)).getbbox() is None)
+    dot = (left, top, right, top + dot_height)
+    original = page.crop(dot)
+    faded = Image.blend(Image.new("RGB", original.size, paper), original, .22)
+    page.paste(faded, dot[:2])
+    letter["dot_box"] = dot
+
+
+def sample_page(footers: list[str] | None = None, *, fixture: SampleFixture = "print") -> tuple[bytes, list[dict]]:
     font = ImageFont.load_default(size=39)
     lines = []
     for paragraph in expected_text(footers or []).splitlines():
@@ -34,6 +57,9 @@ def sample_page(footers: list[str] | None = None) -> tuple[bytes, list[dict]]:
                 x += round(font.getlength(char)) + 4
             annotations.append({"text": word, "letters": letters})
             x += 23
+    if fixture == "faint-dot":
+        quick = next(word for word in annotations if word["text"] == "quick")
+        fade_i_dot(page, quick["letters"][2], paper)
     output = BytesIO()
     page.save(output, "PNG")
     return output.getvalue(), annotations

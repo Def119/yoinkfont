@@ -3,6 +3,7 @@ from time import sleep, time
 
 from . import __version__
 from .compiler import compile_automatic_woff2, compile_font, reference_extraction
+from .diagnostics import run_diagnostic
 from .extract import extract_page
 from .fixture import sample_page
 from .preprocess import prepare_page
@@ -26,6 +27,8 @@ def run_next(store: Store) -> bool:
             result["engine_version"] = __version__
             result["prompt_id"] = PROMPT_ID
             result["extraction"] = extract_page(assets["mask"], expected_text(project["footers"]))
+        elif job["kind"] == "diagnostic":
+            assets, result = run_diagnostic(store, job, project)
         else:
             mask = store.asset(job["project"], "mask")
             if mask is None:
@@ -45,7 +48,7 @@ def run_next(store: Store) -> bool:
                         # A repaired project can have usable glyphs where the automatic run had none.
                         pass
             if project["sample"]:
-                _, annotations = sample_page(project["footers"])
+                _, annotations = sample_page(project["footers"], fixture=project["sample_fixture"] or "print")
                 reference, report = compile_font(mask, reference_extraction(annotations),
                                                  f"{family} Reference")
                 assets["reference"] = reference["woff2"]

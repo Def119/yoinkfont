@@ -75,6 +75,39 @@
           <dl id="run-parameters" class="timings"></dl>
           <p id="run-parameters-empty" class="help">Parameters were not recorded for this run.</p>
         </details>
+        <details id="diagnostic-reruns" hidden><summary>Compare an extraction rerun</summary>
+          <form id="diagnostic-form">
+            <label>Minimum local contrast <input id="diagnostic-contrast" type="number" min="1" max="64" step="1" required></label>
+            <button id="diagnostic-submit" type="submit">Rerun extraction</button>
+          </form>
+          <p id="diagnostic-baseline" class="help"></p>
+          <label id="diagnostic-history" hidden>Saved rerun <select id="diagnostic-run"></select></label>
+          <p id="diagnostic-status" class="help" role="status"></p>
+          <div id="diagnostic-comparison" hidden>
+            <div class="specimen-options">
+              <label>Word region <select id="diagnostic-word"></select></label>
+              <a id="diagnostic-report" class="download">Download diagnostic report</a>
+            </div>
+            <label for="diagnostic-text">Comparison text</label>
+            <textarea id="diagnostic-text" rows="2"></textarea>
+            <div class="panes">
+              <article>
+                <h3>Original extraction</h3>
+                <p id="diagnostic-original-summary" class="help"></p>
+                <canvas id="diagnostic-original-mask" class="diagnostic-mask" role="img" aria-label="Original ink in the selected region"></canvas>
+                <p id="diagnostic-original-word" class="help"></p>
+                <p id="diagnostic-original-specimen" class="specimen"></p>
+              </article>
+              <article>
+                <h3>Rerun</h3>
+                <p id="diagnostic-rerun-summary" class="help"></p>
+                <canvas id="diagnostic-rerun-mask" class="diagnostic-mask" role="img" aria-label="Rerun ink in the same region"></canvas>
+                <p id="diagnostic-rerun-word" class="help"></p>
+                <p id="diagnostic-rerun-specimen" class="specimen"></p>
+              </article>
+            </div>
+          </div>
+        </details>
         <details id="matches" hidden><summary>Prompt matches and letters</summary>
           <p id="coverage"></p>
           <h3>Detected lines</h3>

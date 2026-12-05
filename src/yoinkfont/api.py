@@ -13,14 +13,15 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import __version__
 from .alternates import contextual_crops
 from .compiler import compile_automatic_woff2, compile_font, font_line_height, preview_glyph_metrics
-from .fixture import sample_page
+from .diagnostics import baseline_contrast
+from .fixture import SAMPLE_UPLOAD_NAMES, SampleFixture, sample_page
 from .font_style import MAX_CAP_HEIGHT, MIN_CAP_HEIGHT
 from .kerning import DEFAULT_KERNING_BUNDLES, bundle_pair, inherit_kerning_bundles
 from .ligatures import joined_crops
 from .preprocess import MAX_BYTES
 from .prompts import PROMPT_ID, expected_text, manifest
 from .replacement import DRAWING_BYTES, IMAGE_BYTES, drawing_ink, image_ink, replacement_vector
-from .store import PHOTOS, CropBox, InvalidCrop, SourceUnavailable, Store, font_asset_name
+from .store import PHOTOS, CropBox, InvalidCrop, SourceUnavailable, Store, diagnostic_asset_name, font_asset_name
 
 
 class CandidateSelection(BaseModel):
@@ -89,6 +90,13 @@ class FontSettingsPreview(FontSettingsEdit):
     suggest_for: ContextPair | None = None
 
 
+class DiagnosticRerun(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    revision: Annotated[int, Field(ge=0, strict=True)]
+    min_local_contrast: Annotated[int, Field(ge=1, le=64, strict=True)]
+
+
 def create_app(store: Store | None = None) -> FastAPI:
     app = FastAPI(title="Yoinkfont", version=__version__)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"])
@@ -116,9 +124,9 @@ def create_app(store: Store | None = None) -> FastAPI:
         return [manifest()]
 
     @app.get("/v1/sample")
-    def sample(footers: str = ""):
+    def sample(footers: str = "", fixture: SampleFixture = "print"):
         selected = parse_footers(footers)
-        image, _ = sample_page(selected)
+        image, _ = sample_page(selected, fixture=fixture)
         return Response(image, media_type="image/png")
 
     @app.post("/v1/projects", status_code=202)
@@ -133,8 +141,9 @@ def create_app(store: Store | None = None) -> FastAPI:
         payload = image.file.read(MAX_BYTES + 1)
         if len(payload) > MAX_BYTES:
             raise HTTPException(413, "Use a JPEG, PNG, or WebP image under 12 MiB.")
-        is_sample = image.filename == "generated-sample.png" and payload == sample_page(selected)[0]
-        project_id, job_id = database.create(payload, selected, is_sample)
+        fixture = SAMPLE_UPLOAD_NAMES.get(image.filename)
+        is_sample = fixture is not None and payload == sample_page(selected, fixture=fixture)[0]
+        project_id, job_id = database.create(payload, selected, is_sample, sample_fixture=fixture if is_sample else None)
         return {"project_id": project_id, "job_id": job_id, "status_url": f"/v1/jobs/{job_id}",
                 "source_expires_at": database.project(project_id)["expires"]}
 
@@ -362,6 +371,59 @@ def create_app(store: Store | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         return {"project_id": project_id, "job_id": job_id, "status_url": f"/v1/jobs/{job_id}"}
+
+    @app.get("/v1/projects/{project_id}/diagnostic-runs")
+    def diagnostic_runs(project_id: str):
+        lookup_project(database, project_id)
+        baseline = database.extraction_result(project_id)
+        return {"original_contrast": baseline_contrast(baseline) if baseline else None,
+                "runs": database.diagnostic_runs(project_id)}
+
+    @app.post("/v1/projects/{project_id}/diagnostic-runs", status_code=202)
+    def create_diagnostic(project_id: str, options: DiagnosticRerun):
+        project = lookup_project(database, project_id)
+        if project["deleted_source"] or project["expires"] <= time():
+            raise HTTPException(410, "The source photo has expired or was removed.")
+        baseline = database.extraction_result(project_id)
+        if baseline is None:
+            raise HTTPException(409, "Finish the original extraction before starting a rerun.")
+        if options.min_local_contrast == baseline_contrast(baseline):
+            raise HTTPException(422, "Choose a contrast different from the original run.")
+        try:
+            run_id = database.queue_diagnostic(project_id, options.revision, options.min_local_contrast)
+        except SourceUnavailable as exc:
+            raise HTTPException(410, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"run_id": run_id, "status_url": f"/v1/jobs/{run_id}"}
+
+    def completed_diagnostic(project_id: str, run_id: str):
+        run = database.job(run_id)
+        if not run or run["project"] != project_id or run["kind"] != "diagnostic":
+            raise HTTPException(404, "Diagnostic rerun not found.")
+        if run["status"] != "succeeded":
+            raise HTTPException(409, "This rerun has no completed comparison.")
+        return run["result"]
+
+    @app.get("/v1/projects/{project_id}/diagnostic-runs/{run_id}/report")
+    def diagnostic_report(project_id: str, run_id: str):
+        result = completed_diagnostic(project_id, run_id)
+        return Response(json.dumps(result["report"], indent=2), media_type="application/json", headers={
+            "Content-Disposition": 'attachment; filename="yoinkfont-diagnostics.json"',
+            "X-Content-Type-Options": "nosniff",
+        })
+
+    @app.get("/v1/projects/{project_id}/diagnostic-runs/{run_id}/assets/{name}")
+    def diagnostic_asset(project_id: str, run_id: str, name: Literal["mask", "original.woff2", "rerun.woff2"]):
+        project = lookup_project(database, project_id)
+        if project["deleted_source"] or project["expires"] <= time():
+            raise HTTPException(410, "The diagnostic images and specimen fonts have expired or were removed.")
+        completed_diagnostic(project_id, run_id)
+        payload = database.asset(project_id, diagnostic_asset_name(run_id, name))
+        if payload is None:
+            raise HTTPException(404, "This diagnostic asset is unavailable.")
+        mime = "image/png" if name == "mask" else "font/woff2"
+        return Response(payload, media_type=mime, headers={"X-Content-Type-Options": "nosniff"})
 
     @app.get("/v1/projects/{project_id}/assets/{asset_name}")
     def asset(project_id: str, asset_name: str, revision: Annotated[int | None, Query(ge=0)] = None):

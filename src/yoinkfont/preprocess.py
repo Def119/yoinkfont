@@ -31,10 +31,36 @@ def png(image: Image.Image) -> bytes:
     return output.getvalue()
 
 
-def ink_mask(normalized: Image.Image) -> np.ndarray:
+def ink_mask(normalized: Image.Image, min_local_contrast: int = MIN_LOCAL_CONTRAST, *,
+             lightness_limit: int = INK_LIGHTNESS_LIMIT, local_blur_radius: int = LOCAL_BLUR_RADIUS) -> np.ndarray:
     contrast = np.asarray(normalized, dtype=np.int16)
-    local = np.asarray(normalized.filter(ImageFilter.BoxBlur(LOCAL_BLUR_RADIUS)), dtype=np.int16)
-    return (contrast < INK_LIGHTNESS_LIMIT) & ((local - contrast) >= MIN_LOCAL_CONTRAST)
+    local = np.asarray(normalized.filter(ImageFilter.BoxBlur(local_blur_radius)), dtype=np.int16)
+    return (contrast < lightness_limit) & ((local - contrast) >= min_local_contrast)
+
+
+def remask_page(normalized_png: bytes, min_local_contrast: int, parameters: dict) -> tuple[bytes, dict]:
+    settings = {**parameters, "min_local_contrast": min_local_contrast}
+    settings.setdefault("ink_lightness_limit", INK_LIGHTNESS_LIMIT)
+    settings.setdefault("local_blur_radius_px", LOCAL_BLUR_RADIUS)
+    started = perf_counter()
+    with Image.open(BytesIO(normalized_png)) as image:
+        normalized = image.convert("L")
+    decoded = perf_counter()
+    ink = ink_mask(normalized, min_local_contrast, lightness_limit=settings["ink_lightness_limit"],
+                   local_blur_radius=settings["local_blur_radius_px"])
+    fraction = round(float(ink.mean()), 4)
+    mask = Image.fromarray(np.where(ink, 0, 255).astype(np.uint8))
+    masked = perf_counter()
+    encoded = png(mask)
+    return encoded, {
+        "ink_fraction": fraction,
+        "preprocessing_parameters": settings,
+        "timings_ms": {
+            "read_normalized": round((decoded - started) * 1000, 1),
+            "ink_mask": round((masked - decoded) * 1000, 1),
+            "encode_mask": round((perf_counter() - masked) * 1000, 1),
+        },
+    }
 
 
 def estimate_deskew(mask: Image.Image) -> float:

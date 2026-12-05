@@ -1,6 +1,7 @@
 import {drawMetricsPreview} from "./metrics-preview.js";
 import {createGlyphDrawing} from "./glyph-drawing.js";
 import {createFontSettingsEditor} from "./font-settings.js";
+import {createDiagnosticReruns} from "./diagnostic-reruns.js";
 import {positionBox, renderRunDetails, showWordBoxes} from "./run-inspection.js";
 
 const el = (id) => document.getElementById(id);
@@ -39,6 +40,7 @@ const kerningExamples = [
 const capitalExamples = ["Ll Hh Tt Ii Mm Bb Kk", "Oo Cc Aa Qq Jj", "Lake lake Today today"];
 const drawing = createGlyphDrawing(el("glyph-drawing"), refreshReplacementActions);
 const fontSettings = createFontSettingsEditor(() => ({project, revision}), saveFontSettings);
+const diagnostics = createDiagnosticReruns(request, () => revision);
 
 function disableCropActions(disabled) {
   for (const button of el("crop-actions").querySelectorAll("button")) button.disabled = disabled;
@@ -179,6 +181,7 @@ function hidePageOverlays() {
 }
 
 function resetInspection() {
+  diagnostics.reset();
   el("inspection-controls").hidden = el("run-details").hidden = true;
   el("inspection-mode").value = "reviewed";
   el("inspect-word-boxes").checked = false;
@@ -538,6 +541,7 @@ function showRun(job, reviewed) {
   fontSettings.setAvailable(characters, reviewed);
   refreshKerningExamples();
   renderInspection();
+  diagnostics.setSource(project, page.automaticExtraction, el("text").value);
   if (characters.length) {
     const warning = reviewed.warnings[0];
     notice(warning ? "Extraction complete with warnings. " + warning

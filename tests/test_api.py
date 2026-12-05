@@ -2,6 +2,7 @@ from io import BytesIO
 import json
 from math import cos, radians, sin, tan
 from string import ascii_letters, digits
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +13,7 @@ from PIL import Image, ImageDraw
 
 from yoinkfont import __version__
 from yoinkfont.api import create_app
+from yoinkfont.cli import main as cli_main
 from yoinkfont.fixture import sample_page
 from yoinkfont.kerning import DEFAULT_KERNING_BUNDLES
 from yoinkfont.preprocess import png
@@ -201,6 +203,144 @@ def test_run_inspection_preserves_original_outline_and_extraction_metadata(tmp_p
 
         assert client.delete(base + "/source-image").status_code == 204
         assert client.get(glyph + "/outline", params={**params, "automatic": True}).status_code == 410
+
+
+def test_diagnostic_reruns_compare_without_overwriting_the_reviewed_project(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        photo = client.get("/v1/sample").content
+        upload = client.post("/v1/projects", files={"image": ("generated-sample.png", photo, "image/png")}).json()
+        assert run_next(store)
+        project_id = upload["project_id"]
+        base = f"/v1/projects/{project_id}"
+        runs = base + "/diagnostic-runs"
+        original_mask = client.get(base + "/assets/mask").content
+        slot = next(slot for slot in client.get(base + "/glyphs").json()["glyphs"] if slot["character"] == "x")
+        edited = client.patch(base + "/glyphs/120/metrics", json={
+            "revision": 0, "candidate_id": slot["selected"], "metrics": {"baseline_shift": 41},
+        }).json()
+        assert edited["revision"] == 1
+        client.post(base + "/compile?revision=1").raise_for_status()
+        assert run_next(store)
+        reviewed_font = client.get(base + "/assets/woff2").content
+        assert reviewed_font.startswith(b"wOF2")
+        initial = client.get(runs).json()
+        assert initial == {"original_contrast": 12, "runs": []}
+        assert client.post(runs, json={"revision": 1, "min_local_contrast": 12}).status_code == 422
+        assert client.post(runs, json={"revision": 0, "min_local_contrast": 8}).status_code == 409
+        assert client.post(runs, json={"revision": 1, "min_local_contrast": 65}).status_code == 422
+        choice = {"revision": 1, "min_local_contrast": 8}
+        queued = client.post(runs, json=choice).json()
+        assert client.post(runs, json=choice).json() == queued
+        run = runs + "/" + queued["run_id"]
+        assert client.get(run + "/report").status_code == 409
+        assert run_next(store)
+        completed = client.get(queued["status_url"]).json()
+        assert completed["status"] == "succeeded", completed
+        comparison = client.get(run + "/report")
+        report = comparison.json()
+        assert comparison.headers["content-disposition"] == 'attachment; filename="yoinkfont-diagnostics.json"'
+        assert report["fixture_id"] == f"generated-print:{PROMPT_ID}"
+        assert report["setting"] == {"name": "min_local_contrast", "original": 12,
+                                     "original_recorded": True, "rerun": 8}
+        assert report["review_revision_at_start"] == 1
+        assert report["rerun"]["page_size_px"] == report["original"]["page_size_px"]
+        assert report["rerun"]["ink_fraction"] > report["original"]["ink_fraction"]
+        assert report["rerun"]["timings_ms"]["ink_mask"] >= 0
+        assert report["original"]["specimen_font"]["available"] and report["rerun"]["specimen_font"]["available"]
+        assert "words" not in report and "box" not in report["rerun"]
+        rerun_mask = client.get(run + "/assets/mask").content
+        assert rerun_mask.startswith(b"\x89PNG") and rerun_mask != original_mask
+        for name in ("original.woff2", "rerun.woff2"):
+            assert client.get(run + "/assets/" + name).content.startswith(b"wOF2")
+        assert client.get(base + "/glyphs").json() == edited
+        assert client.get(base + "/assets/woff2").content == reviewed_font
+        assert client.get(base + "/assets/mask").content == original_mask
+        assert [job["min_local_contrast"] for job in client.get(runs).json()["runs"]] == [8]
+
+        pending = client.post(runs, json={**choice, "min_local_contrast": 20}).json()
+        assert pending["run_id"] != queued["run_id"]
+        with store.connect() as db:
+            db.execute("UPDATE projects SET expires=0 WHERE id=?", (project_id,))
+        assert run_next(store)
+        assert client.get(pending["status_url"]).json()["status"] == "failed"
+        store.purge_expired()
+        with store.connect() as db:
+            rows = db.execute("SELECT name FROM assets WHERE project=? AND name LIKE 'diagnostic:%'",
+                              (project_id,)).fetchall()
+        assert not rows
+        assert client.get(run + "/assets/mask").status_code == 410
+        assert client.get(run + "/assets/rerun.woff2").status_code == 410
+        assert client.get(run + "/report").json() == report
+        assert client.get(base + "/assets/woff2").content == reviewed_font
+
+
+def test_faint_dot_is_lost_at_masking_and_cli_matches_api(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        fixture, annotations = sample_page(fixture="faint-dot")
+        assert client.get("/v1/sample?fixture=faint-dot").content == fixture
+        quick = next(word for word in annotations if word["text"] == "quick")
+        dot = quick["letters"][2]["dot_box"]
+        uploaded = client.post("/v1/projects", files={"image": ("generated-faint-dot.png", fixture, "image/png")}).json()
+        assert run_next(store)
+        base = "/v1/projects/" + uploaded["project_id"]
+        baseline = client.get(base + "/glyphs").json()
+        assert client.get(base).json()["sample_fixture"] == "faint-dot"
+        original = client.get(base + "/assets/normalized").content
+        with Image.open(BytesIO(original)) as normalized:
+            assert normalized.crop(dot).getextrema()[0] < 220
+
+        compiled = client.post(base + "/compile?revision=0").json()
+        assert run_next(store)
+        coverage = client.get(compiled["status_url"]).json()["result"]
+        created = client.post(base + "/diagnostic-runs", json={"revision": 0, "min_local_contrast": 48}).json()
+        assert run_next(store)
+        rerun_job = client.get(created["status_url"]).json()
+        assert rerun_job["status"] == "succeeded", rerun_job
+        rerun = base + "/diagnostic-runs/" + created["run_id"]
+        result = rerun_job["result"]
+        assert result["report"]["fixture_id"] == f"generated-faint-dot:{PROMPT_ID}"
+        original_mask = client.get(base + "/assets/mask").content
+        rerun_mask = client.get(rerun + "/assets/mask").content
+        with (Image.open(BytesIO(original_mask)) as original, Image.open(BytesIO(rerun_mask)) as changed):
+            assert original.crop(dot).histogram()[0] > 0
+            assert changed.crop(dot).histogram()[0] == 0
+            for neighbor in (quick["letters"][1], quick["letters"][3]):
+                assert original.crop(neighbor["box"]).histogram()[0] > changed.crop(neighbor["box"]).histogram()[0] > 0
+
+        outputs = []
+        for contrast, selected, path in (
+            (12, {slot["character"]: slot["selected"] for slot in baseline["glyphs"]}, base + "/assets/woff2"),
+            (48, result["glyph_selections"], rerun + "/assets/rerun.woff2"),
+        ):
+            output = tmp_path / f"cli-{contrast}"
+            monkeypatch.setattr(sys, "argv", ["yoinkfont", "--sample", "faint-dot", "--min-local-contrast",
+                                            str(contrast), "--out", str(output)])
+            cli_main()
+            cli = json.loads((output / "report.json").read_text(encoding="utf-8"))
+            assert {slot["character"]: slot["selected"] for slot in cli["extraction"]["glyphs"]} == selected
+            assert cli["font"]["characters"] == coverage["characters"]
+            assert cli["page"]["preprocessing_parameters"]["min_local_contrast"] == contrast
+            assert cli["page"]["fixture_id"] == result["report"]["fixture_id"]
+            assert sum(cid is not None for cid in selected.values()) == result["report"]["rerun"]["selected_glyphs"]
+            api_woff2 = client.get(path)
+            assert api_woff2.status_code == 200
+            with (TTFont(BytesIO(api_woff2.content)) as api_font, TTFont(output / "yoinkfont.ttf") as ttf,
+                  TTFont(output / "yoinkfont.woff2") as woff2):
+                for cli_font in (ttf, woff2):
+                    assert cli_font.getBestCmap() == api_font.getBestCmap()
+                    assert cli_font["hmtx"].metrics == api_font["hmtx"].metrics
+                    assert cli_font.getTableData("GPOS") == api_font.getTableData("GPOS")
+                    for name in api_font.getBestCmap().values():
+                        assert cli_font["glyf"][name].getCoordinates(cli_font["glyf"]) == (
+                            api_font["glyf"][name].getCoordinates(api_font["glyf"])
+                        )
+                shapes = {char: (api_font["glyf"][api_font.getBestCmap()[ord(char)]].numberOfContours,
+                                 api_font["hmtx"][api_font.getBestCmap()[ord(char)]][0]) for char in "uic"}
+                outputs.append(shapes)
+        assert outputs[0]["i"][0] == 2 and outputs[1]["i"][0] == 1
+        assert all(outputs[0][char] == outputs[1][char] for char in "uc")
 
 
 def test_late_compile_cannot_publish_after_candidate_edit(tmp_path):

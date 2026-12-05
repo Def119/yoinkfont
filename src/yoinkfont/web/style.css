@@ -63,6 +63,13 @@ button:hover:not(:disabled), .download:hover { text-decoration: underline; }
 .word-box.needs-review { border-color: var(--negative); border-style: dashed; }
 #inspection-controls { margin: 0 0 12px; }
 #run-details { margin-bottom: 12px; }
+#diagnostic-reruns { margin-bottom: 12px; }
+#diagnostic-form { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; margin: 10px 0 8px; }
+#diagnostic-form label, #diagnostic-history { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#diagnostic-contrast { width: 6em; }
+#diagnostic-word { max-width: min(100%, 18em); }
+#diagnostic-text { margin-top: 6px; }
+.diagnostic-mask { max-width: 100%; border: 1px solid var(--border); }
 .baseline { position: absolute; border-bottom: 1px dashed var(--accent); pointer-events: none; }
 .cut-guide { position: absolute; border-left: 2px dashed var(--negative); transform: translateX(-50%); pointer-events: none; }
 #crop { max-width: 100%; border: 1px solid var(--border); margin-bottom: 10px; }

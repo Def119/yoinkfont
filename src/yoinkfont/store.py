@@ -33,6 +33,10 @@ def font_asset_name(name: str, revision: int) -> str:
     return f"{name}:{revision}" if revision else name
 
 
+def diagnostic_asset_name(run: str, name: str) -> str:
+    return f"diagnostic:{run}:{name}"
+
+
 class Store:
     """The local single-worker project store."""
 
@@ -48,13 +52,13 @@ class Store:
                     revision INTEGER NOT NULL DEFAULT 0, selections TEXT NOT NULL DEFAULT '{}',
                     exclusions TEXT NOT NULL DEFAULT '{}', crop_boxes TEXT NOT NULL DEFAULT '{}',
                     glyph_metrics TEXT NOT NULL DEFAULT '{}', replacements TEXT NOT NULL DEFAULT '{}',
-                    font_settings TEXT NOT NULL DEFAULT '{}'
+                    font_settings TEXT NOT NULL DEFAULT '{}', sample_fixture TEXT
                 );
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
                     kind TEXT NOT NULL, status TEXT NOT NULL, queued REAL NOT NULL,
                     started REAL, finished REAL, result TEXT, error TEXT,
-                    revision INTEGER NOT NULL DEFAULT 0
+                    revision INTEGER NOT NULL DEFAULT 0, min_local_contrast INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, queued);
                 CREATE TABLE IF NOT EXISTS assets (
@@ -71,13 +75,18 @@ class Store:
                 ("projects", "glyph_metrics", "TEXT NOT NULL DEFAULT '{}'"),
                 ("projects", "replacements", "TEXT NOT NULL DEFAULT '{}'"),
                 ("projects", "font_settings", "TEXT NOT NULL DEFAULT '{}'"),
+                ("projects", "sample_fixture", "TEXT"),
                 ("jobs", "revision", "INTEGER NOT NULL DEFAULT 0"),
+                ("jobs", "min_local_contrast", "INTEGER"),
             ):
                 columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
                 if column not in columns:
                     db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_project_kind_revision "
-                       "ON jobs(project, kind, revision)")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_project_main_revision "
+                       "ON jobs(project, kind, revision) WHERE kind IN ('extract','compile')")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_project_diagnostic_setting "
+                       "ON jobs(project, revision, min_local_contrast) WHERE kind='diagnostic'")
+            db.execute("DROP INDEX IF EXISTS jobs_project_kind_revision")
             db.execute("DROP INDEX IF EXISTS jobs_project_kind")
 
     @classmethod
@@ -95,13 +104,16 @@ class Store:
         finally:
             db.close()
 
-    def create(self, payload: bytes, footers: list[str], sample: bool) -> tuple[str, str]:
+    def create(self, payload: bytes, footers: list[str], sample: bool, *,
+               sample_fixture: str | None = None) -> tuple[str, str]:
         project_id, job_id = uuid4().hex, uuid4().hex
         now = time()
         with self.connect() as db:
-            db.execute("INSERT INTO projects (id, footers, sample, expires, font_settings) VALUES (?, ?, ?, ?, ?)",
+            db.execute("INSERT INTO projects (id, footers, sample, expires, font_settings, sample_fixture) "
+                       "VALUES (?, ?, ?, ?, ?, ?)",
                        (project_id, json.dumps(footers), sample, now + SOURCE_TTL,
-                        json.dumps({"t_kerning": DEFAULT_T_KERNING, "kerning_bundles": DEFAULT_KERNING_BUNDLES})))
+                        json.dumps({"t_kerning": DEFAULT_T_KERNING, "kerning_bundles": DEFAULT_KERNING_BUNDLES}),
+                        sample_fixture))
             db.execute("INSERT INTO assets VALUES (?, 'upload', ?)", (project_id, payload))
             db.execute("INSERT INTO jobs (id, project, kind, status, queued) VALUES "
                        "(?, ?, 'extract', 'queued', ?)", (job_id, project_id, now))
@@ -113,7 +125,7 @@ class Store:
             if row is None:
                 return None
             jobs = db.execute("SELECT id, kind, status, revision FROM jobs WHERE project=? "
-                              "AND (kind='extract' OR revision=?) ORDER BY queued",
+                              "AND (kind='extract' OR (kind='compile' AND revision=?)) ORDER BY queued",
                               (project_id, row["revision"])).fetchall()
         state = dict(row)
         del state["selections"]
@@ -140,10 +152,14 @@ class Store:
         return self.asset(project, "woff2") or self.asset(project, "automatic")
 
     def automatic_extraction(self, project: str) -> dict | None:
+        result = self.extraction_result(project)
+        return result["extraction"] if result else None
+
+    def extraction_result(self, project: str) -> dict | None:
         with self.connect() as db:
             row = db.execute("SELECT result FROM jobs WHERE project=? AND kind='extract' AND status='succeeded'",
                              (project,)).fetchone()
-        return json.loads(row["result"])["extraction"] if row else None
+        return json.loads(row["result"]) if row else None
 
     def glyphs(self, project: str) -> dict | None:
         with self.connect() as db:
@@ -319,12 +335,43 @@ class Store:
         with self.connect() as db:
             db.execute("UPDATE jobs SET status='queued', started=NULL WHERE status='running'")
 
+    def diagnostic_runs(self, project: str) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute("SELECT id, status, revision, min_local_contrast FROM jobs "
+                              "WHERE project=? AND kind='diagnostic' ORDER BY queued DESC", (project,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def queue_diagnostic(self, project: str, revision: int, min_local_contrast: int) -> str:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            state = db.execute("SELECT revision, expires, deleted_source FROM projects WHERE id=?", (project,)).fetchone()
+            if not state or state["deleted_source"] or state["expires"] <= time():
+                raise SourceUnavailable("The source photo has expired or was removed.")
+            if revision != state["revision"]:
+                raise ValueError("This project has a newer edit. Reload before starting a rerun.")
+            ready = db.execute("SELECT 1 FROM assets WHERE project=? AND name='normalized'", (project,)).fetchone()
+            if not ready:
+                raise ValueError("A normalized page is required for a rerun.")
+            existing = db.execute("SELECT id, status FROM jobs WHERE project=? AND kind='diagnostic' "
+                                  "AND revision=? AND min_local_contrast=?",
+                                  (project, revision, min_local_contrast)).fetchone()
+            if existing:
+                if existing["status"] == "failed":
+                    db.execute("UPDATE jobs SET status='queued', queued=?, started=NULL, finished=NULL, "
+                               "result=NULL, error=NULL WHERE id=?", (time(), existing["id"]))
+                return existing["id"]
+            job_id = uuid4().hex
+            db.execute("INSERT INTO jobs (id, project, kind, status, queued, revision, min_local_contrast) "
+                       "VALUES (?, ?, 'diagnostic', 'queued', ?, ?, ?)",
+                       (job_id, project, time(), revision, min_local_contrast))
+            return job_id
+
     def claim(self):
         with self.connect() as db:
             row = db.execute("""
                 UPDATE jobs SET status='running', started=?
                 WHERE id=(SELECT id FROM jobs WHERE status='queued' ORDER BY queued LIMIT 1)
-                RETURNING id, project, kind, revision
+                RETURNING id, project, kind, revision, min_local_contrast, queued, started
             """, (time(),)).fetchone()
         return row
 
@@ -343,6 +390,8 @@ class Store:
                 if job["kind"] == "compile":
                     assets = {name if name == "automatic" else font_asset_name(name, job["revision"]): data
                               for name, data in assets.items()}
+                elif job["kind"] == "diagnostic":
+                    assets = {diagnostic_asset_name(job["id"], name): data for name, data in assets.items()}
                 db.executemany("INSERT OR REPLACE INTO assets VALUES (?, ?, ?)",
                                [(job["project"], name, data) for name, data in assets.items()])
             if job["kind"] == "extract":
@@ -352,7 +401,7 @@ class Store:
 
     def purge_expired(self):
         with self.connect() as db:
-            db.execute("DELETE FROM assets WHERE name IN (?, ?, ?, ?) AND project IN "
+            db.execute("DELETE FROM assets WHERE (name IN (?, ?, ?, ?) OR name LIKE 'diagnostic:%') AND project IN "
                        "(SELECT id FROM projects WHERE expires <= ? OR deleted_source=1)",
                        (*PHOTOS, time()))
 
@@ -360,7 +409,7 @@ class Store:
         with self.connect() as db:
             if source_only:
                 db.execute("UPDATE projects SET deleted_source=1 WHERE id=?", (project,))
-                db.execute("DELETE FROM assets WHERE project=? AND name IN (?, ?, ?, ?)",
+                db.execute("DELETE FROM assets WHERE project=? AND (name IN (?, ?, ?, ?) OR name LIKE 'diagnostic:%')",
                            (project, *PHOTOS))
             else:
                 db.execute("DELETE FROM projects WHERE id=?", (project,))
