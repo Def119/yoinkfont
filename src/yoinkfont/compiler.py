@@ -12,13 +12,14 @@ from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.svgLib import SVGPath
+from fontTools.ttLib import TTFont
 from fontTools.ttLib.tables._g_l_y_f import Glyph
 from PIL import Image, ImageOps
 import vtracer
 
 from .alternates import contextual_crops, recommend_crop
 from .font_style import CAP_HEIGHT_ANCHORS, align_capital, cap_height_guide, line_metrics, style_glyph
-from .kerning import automatic_kerning, variant_kerning
+from .kerning import DEFAULT_KERNING_BUNDLES, DEFAULT_T_KERNING, automatic_kerning, variant_kerning
 from .ligatures import joined_crops
 
 
@@ -373,6 +374,18 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
         "elapsed_ms": round((perf_counter() - started) * 1000, 1),
     }
     return assets, report
+
+
+def compile_automatic_woff2(mask: bytes, extraction: dict, family: str) -> bytes:
+    settings = {"t_kerning": DEFAULT_T_KERNING, "kerning_bundles": DEFAULT_KERNING_BUNDLES}
+    assets, _ = compile_font(mask, extraction, f"{family} Automatic", settings=settings, formats=("woff2",))
+    return assets["woff2"]
+
+
+def font_line_height(payload: bytes) -> int:
+    with TTFont(BytesIO(payload)) as font:
+        header = font["hhea"]
+        return header.ascent - header.descent + header.lineGap
 
 
 def reference_extraction(annotations: list[dict]) -> dict:

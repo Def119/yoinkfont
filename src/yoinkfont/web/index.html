@@ -201,7 +201,10 @@ Today I felt warm on a quiet road.</textarea>
           <label id="specimen-ligatures-control" class="view-label" hidden>
             <input id="specimen-ligatures" type="checkbox" checked> Ligatures
           </label>
+          <button id="compare-automatic" class="secondary" type="button"
+            aria-expanded="false" aria-controls="automatic-panel" hidden>Compare automatic</button>
         </div>
+        <p id="automatic-status" class="help" role="status" hidden></p>
         <form id="font-settings-editor" hidden>
           <fieldset id="font-settings-fields">
             <legend>Font adjustments</legend>
@@ -296,7 +299,8 @@ Today I felt warm on a quiet road.</textarea>
           </fieldset>
         </form>
         <div class="panes" id="font-panes" hidden>
-          <article><h3>Extracted font</h3><p id="render" class="specimen"></p></article>
+          <article><h3 id="compiled-heading">Extracted font</h3><p id="render" class="specimen"></p></article>
+          <article id="automatic-panel" hidden><h3>Automatic font</h3><p id="automatic" class="specimen"></p></article>
           <article id="reference-panel" hidden><h3>Reference crops</h3><p id="reference" class="specimen"></p></article>
         </div>
         <p id="font-status" role="status"></p>

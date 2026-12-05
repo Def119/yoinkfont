@@ -1,7 +1,7 @@
 import logging
 from time import sleep, time
 
-from .compiler import compile_font, reference_extraction
+from .compiler import compile_automatic_woff2, compile_font, reference_extraction
 from .extract import extract_page
 from .fixture import sample_page
 from .preprocess import prepare_page
@@ -33,6 +33,14 @@ def run_next(store: Store) -> bool:
             family = f"Yoinkfont {job['project'][:12]}"
             assets, result = compile_font(mask, extraction, family, settings=project["font_settings"])
             result["revision"] = job["revision"]
+            if job["revision"] and not store.automatic_woff2(job["project"]):
+                automatic = store.automatic_extraction(job["project"])
+                if automatic is not None:
+                    try:
+                        assets["automatic"] = compile_automatic_woff2(mask, automatic, family)
+                    except ValueError:
+                        # A repaired project can have usable glyphs where the automatic run had none.
+                        pass
             if project["sample"]:
                 _, annotations = sample_page(project["footers"])
                 reference, report = compile_font(mask, reference_extraction(annotations),

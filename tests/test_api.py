@@ -103,6 +103,7 @@ def test_save_candidate_preserves_automatic_result_and_exports_reviewed_revision
         assert client.post(base + "/compile?revision=0").status_code == 409
         assert client.get(base + "/assets/ttf").status_code == 404
         assert client.get(base + "/assets/ttf?revision=0").content == original_font
+        assert client.get(base + "/assets/automatic").content == client.get(base + "/assets/woff2?revision=0").content
 
         second = client.post(base + "/compile?revision=1").json()
         assert second["job_id"] != first["job_id"]
@@ -124,6 +125,42 @@ def test_save_candidate_preserves_automatic_result_and_exports_reviewed_revision
         assert client.delete(base + "/source-image").status_code == 204
         assert client.patch(edit_url, json={"candidate_id": broken["id"], "revision": 2}).status_code == 410
         assert client.get(base + "/assets/ttf?revision=1").status_code == 200
+
+
+def test_automatic_comparison_survives_a_first_compile_after_review(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        image, _ = damaged_x_fixture()
+        upload = client.post("/v1/projects", files={"image": ("damaged-x.png", image, "image/png")}).json()
+        assert run_next(store)
+        base = "/v1/projects/" + upload["project_id"]
+        compare = base + "/assets/automatic"
+        slot = next(slot for slot in client.get(base + "/glyphs").json()["glyphs"] if slot["character"] == "x")
+        alternate = next(crop for crop in slot["candidates"] if crop["id"] != slot["selected"])
+        edited = client.patch(base + "/glyphs/120", json={"candidate_id": alternate["id"], "revision": 0})
+        assert edited.json()["revision"] == 1
+        automatic = client.get(compare)
+        assert automatic.status_code == 200
+        assert client.get(base + "/assets/woff2?revision=0").status_code == 404
+        assert len(client.get(base).json()["jobs"]) == 1
+
+        compiled = client.post(base + "/compile?revision=1").json()
+        assert run_next(store)
+        assert client.get(compiled["status_url"]).json()["status"] == "succeeded"
+        saved = client.get(compare).content
+        reviewed = client.get(base + "/assets/woff2?revision=1").content
+        with (TTFont(BytesIO(automatic.content)) as before, TTFont(BytesIO(saved)) as keep,
+              TTFont(BytesIO(reviewed)) as after):
+            hhea = before["hhea"]
+            assert int(automatic.headers["X-Yoinkfont-Line-Height"]) == hhea.ascent - hhea.descent + hhea.lineGap
+            assert before["glyf"]["uni0078"].numberOfContours == keep["glyf"]["uni0078"].numberOfContours == 1
+            assert after["glyf"]["uni0078"].numberOfContours > 1
+            assert list(before["glyf"]["uni0078"].coordinates) == list(keep["glyf"]["uni0078"].coordinates)
+        assert client.delete(base + "/source-image").status_code == 204
+        assert client.get(compare).content == saved
+        assert client.get(base + "/assets/woff2").content == reviewed
+        assert client.delete(base).status_code == 204
+        assert client.get(compare).status_code == 404
 
 
 def test_late_compile_cannot_publish_after_candidate_edit(tmp_path):

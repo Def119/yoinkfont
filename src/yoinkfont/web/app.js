@@ -8,6 +8,7 @@ let project;
 let page;
 let report;
 let faces = [];
+let automaticFace;
 let sourceAvailable = false;
 let sourceExpiryTimer;
 let cropPreview;
@@ -77,6 +78,11 @@ function clearFont(message = "") {
   report = null;
   faces.forEach((face) => document.fonts.delete(face));
   faces = [];
+  automaticFace = null;
+  el("automatic-panel").hidden = el("compare-automatic").hidden = el("automatic-status").hidden = true;
+  el("compare-automatic").setAttribute("aria-expanded", "false");
+  el("compare-automatic").textContent = "Compare automatic";
+  el("compare-automatic").disabled = false;
   el("downloads").replaceChildren();
   el("downloads").hidden = el("font-panes").hidden = true;
   el("font-status").textContent = message;
@@ -557,13 +563,14 @@ function loadExamples(examples) {
 }
 
 function renderText() {
-  for (const id of ["render", "reference", "font-draft"]) {
+  for (const id of ["render", "reference", "automatic", "font-draft"]) {
     const paragraph = el(id);
     paragraph.textContent = el("text").value;
     paragraph.style.fontSize = el("size").value + "px";
   }
   const kerning = el("specimen-kerning").checked ? "normal" : "none";
   el("render").style.fontKerning = el("font-draft").style.fontKerning = kerning;
+  el("automatic").style.fontKerning = kerning;
   const alternates = '"calt" ' + (el("specimen-alternates").checked ? 1 : 0);
   const ligatures = '"liga" ' + (el("specimen-ligatures").checked ? 1 : 0);
   el("render").style.fontFeatureSettings = el("font-draft").style.fontFeatureSettings =
@@ -595,6 +602,8 @@ async function showFont(job) {
   faces.push(extracted);
   el("render").style.fontFamily = '"' + extracted.family + '", sans-serif';
   el("render").style.lineHeight = result.line_height_units ? result.line_height_units / 1000 : "";
+  el("compiled-heading").textContent = compiledRevision ? "Reviewed font" : "Extracted font";
+  el("compare-automatic").hidden = !compiledRevision;
   el("reference-panel").hidden = true;
   if (reference) {
     document.fonts.add(reference);
@@ -605,7 +614,9 @@ async function showFont(job) {
   }
   el("font-panes").hidden = el("downloads").hidden = false;
   el("downloads").replaceChildren();
-  const css = '@font-face {\n  font-family: "' + report.family + '";\n  src: url("yoinkfont.woff2") format("woff2");\n}\n';
+  const fontFilename = "yoinkfont-" + activeProject.slice(0, 12);
+  const css = '@font-face {\n  font-family: "' + report.family + '";\n  src: url("' + fontFilename +
+    '.woff2") format("woff2");\n}\n';
   const files = {"ttf": versioned("ttf"), "woff2": versioned("woff2"),
     "json": "data:application/json," + encodeURIComponent(JSON.stringify(report, null, 2)),
     "css": "data:text/css," + encodeURIComponent(css)};
@@ -614,10 +625,53 @@ async function showFont(job) {
     link.className = "download";
     link.textContent = ext === "json" ? "Coverage report" : ext.toUpperCase();
     link.href = url;
-    link.download = "yoinkfont." + ext;
+    link.download = (ext === "ttf" || ext === "woff2" ? fontFilename : "yoinkfont") + "." + ext;
     el("downloads").append(link);
   }
   renderText();
+}
+
+async function compareAutomatic() {
+  const button = el("compare-automatic");
+  const panel = el("automatic-panel");
+  const status = el("automatic-status");
+  const compiled = report;
+  if (!compiled) return;
+  if (!panel.hidden) {
+    panel.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    button.textContent = "Compare automatic";
+    return;
+  }
+  if (!automaticFace) {
+    button.disabled = true;
+    status.hidden = false;
+    status.textContent = "Loading automatic font…";
+    try {
+      const response = await fetch(asset("automatic"));
+      if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.detail || "The automatic font could not be loaded.");
+      }
+      const face = new FontFace("Automatic-" + project, await response.arrayBuffer());
+      await face.load();
+      if (compiled !== report) return;
+      automaticFace = face;
+      document.fonts.add(face);
+      faces.push(face);
+      el("automatic").style.fontFamily = '"' + face.family + '", sans-serif';
+      el("automatic").style.lineHeight = Number(response.headers.get("X-Yoinkfont-Line-Height")) / 1000 || "";
+    } catch (error) {
+      if (compiled === report) status.textContent = error.message;
+      return;
+    } finally {
+      if (compiled === report) button.disabled = false;
+    }
+  }
+  status.hidden = true;
+  panel.hidden = false;
+  button.setAttribute("aria-expanded", "true");
+  button.textContent = "Hide automatic";
 }
 
 async function readProject() {
@@ -1021,6 +1075,7 @@ el("size").addEventListener("change", renderText);
 el("specimen-kerning").addEventListener("change", renderText);
 el("specimen-alternates").addEventListener("change", renderText);
 el("specimen-ligatures").addEventListener("change", renderText);
+el("compare-automatic").addEventListener("click", compareAutomatic);
 el("compile").addEventListener("click", async () => {
   if (compiling || savingCrop) return;
   compiling = true;

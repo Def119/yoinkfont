@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .alternates import contextual_crops
-from .compiler import compile_font, preview_glyph_metrics
+from .compiler import compile_automatic_woff2, compile_font, font_line_height, preview_glyph_metrics
 from .fixture import sample_page
 from .font_style import MAX_CAP_HEIGHT, MIN_CAP_HEIGHT
 from .kerning import DEFAULT_KERNING_BUNDLES, bundle_pair, inherit_kerning_bundles
@@ -344,6 +344,23 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.get("/v1/projects/{project_id}/assets/{asset_name}")
     def asset(project_id: str, asset_name: str, revision: Annotated[int | None, Query(ge=0)] = None):
         row = lookup_project(database, project_id)
+        if asset_name == "automatic":
+            payload = database.automatic_woff2(project_id)
+            if payload is None:
+                if row["deleted_source"] or row["expires"] <= time():
+                    raise HTTPException(410, "The automatic font requires the original ink mask.")
+                extraction = database.automatic_extraction(project_id)
+                mask = database.asset(project_id, "mask")
+                if extraction is None or mask is None:
+                    raise HTTPException(404, "The automatic extraction is unavailable.")
+                try:
+                    payload = compile_automatic_woff2(mask, extraction, f"Yoinkfont {project_id[:12]}")
+                except ValueError as exc:
+                    raise HTTPException(422, "The automatic extraction has no usable font.") from exc
+            return Response(payload, media_type="font/woff2", headers={
+                "X-Content-Type-Options": "nosniff",
+                "X-Yoinkfont-Line-Height": str(font_line_height(payload)),
+            })
         storage_name = asset_name
         if asset_name in PHOTOS[1:]:
             if row["deleted_source"] or row["expires"] <= time():

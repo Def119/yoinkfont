@@ -136,6 +136,15 @@ class Store:
             row = db.execute("SELECT data FROM assets WHERE project=? AND name=?", (project, name)).fetchone()
         return row["data"] if row else None
 
+    def automatic_woff2(self, project: str):
+        return self.asset(project, "woff2") or self.asset(project, "automatic")
+
+    def automatic_extraction(self, project: str) -> dict | None:
+        with self.connect() as db:
+            row = db.execute("SELECT result FROM jobs WHERE project=? AND kind='extract' AND status='succeeded'",
+                             (project,)).fetchone()
+        return json.loads(row["result"])["extraction"] if row else None
+
     def glyphs(self, project: str) -> dict | None:
         with self.connect() as db:
             row = db.execute("""
@@ -332,7 +341,8 @@ class Store:
                 error, result, assets = "The source photo has expired or was removed.", None, {}
             if not error:
                 if job["kind"] == "compile":
-                    assets = {font_asset_name(name, job["revision"]): data for name, data in assets.items()}
+                    assets = {name if name == "automatic" else font_asset_name(name, job["revision"]): data
+                              for name, data in assets.items()}
                 db.executemany("INSERT OR REPLACE INTO assets VALUES (?, ?, ?)",
                                [(job["project"], name, data) for name, data in assets.items()])
             if job["kind"] == "extract":
