@@ -1,10 +1,11 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 from time import time
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
@@ -21,7 +22,8 @@ from .ligatures import joined_crops
 from .preprocess import MAX_BYTES
 from .prompts import PROMPT_ID, expected_text, manifest
 from .replacement import DRAWING_BYTES, IMAGE_BYTES, drawing_ink, image_ink, replacement_vector
-from .store import PHOTOS, CropBox, InvalidCrop, SourceUnavailable, Store, diagnostic_asset_name, font_asset_name
+from .store import (PHOTOS, CropBox, InvalidCrop, SourceUnavailable, Store, UploadConflict,
+                    diagnostic_asset_name, font_asset_name)
 
 
 class CandidateSelection(BaseModel):
@@ -134,6 +136,7 @@ def create_app(store: Store | None = None) -> FastAPI:
         image: Annotated[UploadFile, File()],
         prompt_id: Annotated[str, Form()] = PROMPT_ID,
         footers: Annotated[str, Form()] = "",
+        idempotency_key: Annotated[str | None, Header(min_length=1, max_length=128)] = None,
     ):
         if prompt_id != PROMPT_ID:
             raise HTTPException(422, "Unknown prompt. Choose a prompt listed by this service.")
@@ -143,7 +146,17 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(413, "Use a JPEG, PNG, or WebP image under 12 MiB.")
         fixture = SAMPLE_UPLOAD_NAMES.get(image.filename)
         is_sample = fixture is not None and payload == sample_page(selected, fixture=fixture)[0]
-        project_id, job_id = database.create(payload, selected, is_sample, sample_fixture=fixture if is_sample else None)
+        sample_fixture = fixture if is_sample else None
+        retry = None
+        if idempotency_key is not None:
+            fingerprint = sha256(json.dumps([prompt_id, selected, sample_fixture]).encode("utf-8"))
+            fingerprint.update(payload)
+            retry = idempotency_key, fingerprint.hexdigest()
+        try:
+            project_id, job_id = database.create(payload, selected, is_sample,
+                                                 sample_fixture=sample_fixture, upload_retry=retry)
+        except UploadConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         return {"project_id": project_id, "job_id": job_id, "status_url": f"/v1/jobs/{job_id}",
                 "source_expires_at": database.project(project_id)["expires"]}
 

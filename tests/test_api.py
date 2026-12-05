@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
 from math import cos, radians, sin, tan
@@ -19,6 +20,7 @@ from yoinkfont.kerning import DEFAULT_KERNING_BUNDLES
 from yoinkfont.preprocess import png
 from yoinkfont.prompts import PROMPT_ID
 from yoinkfont.store import Store
+from yoinkfont import worker
 from yoinkfont.worker import run_next
 from test_core import alternate_x_fixture, damaged_x_fixture, quick_join_fixture
 
@@ -72,6 +74,121 @@ def test_bad_upload_and_expiry(tmp_path):
         assert run_next(store)
         assert "expired" in client.get(expired["status_url"]).json()["error"]
         assert store.asset(expired["project_id"], "upload") is None
+
+
+def test_retried_upload_reuses_its_project_and_job(tmp_path):
+    store = Store(tmp_path)
+    app = create_app(store)
+    photo = sample_page()[0]
+    files = {"image": ("generated-sample.png", photo, "image/png")}
+    headers = {"Idempotency-Key": "upload-retry-fixture"}
+
+    def upload():
+        with TestClient(app) as client:
+            response = client.post("/v1/projects", files=files, headers=headers)
+            assert response.status_code == 202
+            return response.json()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, retry = pool.map(lambda _: upload(), range(2))
+    assert retry == first
+    assert run_next(store)
+    assert not run_next(store)
+    assert upload() == first
+
+    with TestClient(app) as client:
+        conflict = client.post("/v1/projects", files=files, headers=headers, data={"footers": "capitals"})
+        assert conflict.status_code == 409
+        assert "different photo or prompt" in conflict.json()["detail"]
+        different = client.post("/v1/projects", files={"image": ("page.png", b"other photo", "image/png")}, headers=headers)
+        assert different.status_code == 409
+        independent = client.post("/v1/projects", files=files).json()
+        assert independent["project_id"] != first["project_id"]
+        assert independent["job_id"] != first["job_id"]
+        reviewed = client.get("/v1/projects/" + first["project_id"]).json()
+        assert "upload_key" not in reviewed and "upload_fingerprint" not in reviewed
+
+
+def test_expiry_during_compilation_preserves_edits_and_previous_exports(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    app = create_app(store)
+    with TestClient(app) as client, TestClient(app) as second_client:
+        photo = sample_page()[0]
+        posted = client.post("/v1/projects", files={"image": ("page.png", photo, "image/png")}).json()
+        assert run_next(store)
+        project = posted["project_id"]
+        base = "/v1/projects/" + project
+        published = client.post(base + "/compile?revision=0").json()
+        assert run_next(store)
+        previous = {ext: client.get(base + f"/assets/{ext}?revision=0").content for ext in ("ttf", "woff2")}
+
+        slot = next(slot for slot in client.get(base + "/glyphs").json()["glyphs"] if slot["character"] == "x")
+        edit = {"candidate_id": slot["selected"], "revision": 0, "metrics": {"baseline_shift": 70}}
+        saved = client.patch(base + "/glyphs/120/metrics", json=edit).json()
+        assert saved["revision"] == 1
+        assert second_client.patch(base + "/glyphs/120/metrics", json={
+            **edit, "metrics": {"baseline_shift": -20},
+        }).status_code == 409
+        pending = client.post(base + "/compile?revision=1").json()
+        actual_compile = worker.compile_font
+
+        def expire_after_compiling(*args, **kwargs):
+            result = actual_compile(*args, **kwargs)
+            assert store.job(pending["job_id"])["status"] == "running"
+            assert set(result[0]) == {"ttf", "woff2"}
+            with store.connect() as db:
+                db.execute("UPDATE projects SET expires=0 WHERE id=?", (project,))
+            return result
+
+        monkeypatch.setattr(worker, "compile_font", expire_after_compiling)
+        assert run_next(store)
+        interrupted = client.get(pending["status_url"]).json()
+        assert interrupted["status"] == "failed"
+        assert "expired" in interrupted["error"]
+        state = client.get(base).json()
+        assert state["source_available"] is False
+        assert state["revision"] == 1
+        assert state["last_compiled"] == {"id": published["job_id"], "revision": 0}
+        retained = client.get(base + "/glyphs").json()
+        assert retained == saved
+        assert client.patch(base + "/glyphs/120/metrics", json={**edit, "revision": 1}).status_code == 410
+        assert client.patch(base + "/settings", json={"revision": 1, "settings": {"weight": 8}}).status_code == 410
+        for ext, content in previous.items():
+            assert client.get(base + f"/assets/{ext}?revision=1").status_code == 404
+            assert client.get(base + f"/assets/{ext}?revision=0").content == content
+        store.purge_expired()
+        assert store.asset(project, "mask") is None
+        assert client.get(base + "/assets/mask").status_code == 410
+
+
+def test_deletion_cascades_assets_and_jobs_and_scopes_diagnostic_urls(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        photo = sample_page()[0]
+        files = {"image": ("page.png", photo, "image/png")}
+        first, other = [client.post("/v1/projects", files=files).json() for _ in range(2)]
+        assert run_next(store) and run_next(store)
+        base = "/v1/projects/" + first["project_id"]
+        unrelated = "/v1/projects/" + other["project_id"]
+        compiled = client.post(base + "/compile?revision=0").json()
+        assert run_next(store)
+        diagnostic = client.post(base + "/diagnostic-runs",
+                                 json={"revision": 0, "min_local_contrast": 8}).json()
+        assert run_next(store)
+        run_suffix = "/diagnostic-runs/" + diagnostic["run_id"]
+        for suffix in ("/report", "/assets/mask", "/assets/rerun.woff2"):
+            assert client.get(base + run_suffix + suffix).status_code == 200
+            assert client.get(unrelated + run_suffix + suffix).status_code == 404
+        assert client.get(unrelated + "/assets/woff2").status_code == 404
+        assert client.delete(base).status_code == 204
+        for path in (base, base + "/assets/woff2", base + run_suffix + "/report",
+                     base + run_suffix + "/assets/mask", first["status_url"], compiled["status_url"],
+                     diagnostic["status_url"]):
+            assert client.get(path).status_code == 404
+        with store.connect() as db:
+            assert db.execute("SELECT COUNT(*) FROM assets WHERE project=?", (first["project_id"],)).fetchone()[0] == 0
+            assert db.execute("SELECT COUNT(*) FROM jobs WHERE project=?", (first["project_id"],)).fetchone()[0] == 0
+        assert client.get(unrelated + "/assets/mask").status_code == 200
 
 
 def test_save_candidate_preserves_automatic_result_and_exports_reviewed_revision(tmp_path):

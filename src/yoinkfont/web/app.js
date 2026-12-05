@@ -24,6 +24,7 @@ let replacementImageUrl;
 let replacementPreviewRequest;
 let savingCrop = false;
 let compiling = false;
+let uploadAttempt;
 let metricsPreviewTimer;
 let metricsPreviewRequest;
 const cropEdges = ["crop-left", "crop-top", "crop-right", "crop-bottom"];
@@ -168,7 +169,12 @@ function showSourceRetention(state) {
   if (sourceAvailable) {
     retention.replaceChildren("Source photo and ink mask expire on ", time, ".");
     // The service assigns a 24-hour source lifetime, within the browser timer range.
-    sourceExpiryTimer = setTimeout(expire, Math.max(0, expiry.getTime() - Date.now()));
+    sourceExpiryTimer = setTimeout(() => {
+      expire();
+      request("/v1/projects/" + state.id).then(restorePublishedFont).catch((error) => {
+        if (project === state.id) notice(error.message, true);
+      });
+    }, Math.max(0, expiry.getTime() - Date.now()));
   } else {
     expire();
   }
@@ -639,14 +645,17 @@ function renderText() {
   if (report) {
     const gaps = [...new Set([...el("text").value].filter(
       (char) => !/\s/.test(char) && !["extracted", "replaced"].includes(report.characters[char])))];
-    el("font-status").textContent = "Revision " + revision + " · compiled in " + report.elapsed_ms + " ms · WOFF2 " +
+    const version = report.revision === revision ? "Revision " + revision
+      : "Last compiled revision " + report.revision + " · saved revision " + revision;
+    el("font-status").textContent = version + " · compiled in " + report.elapsed_ms + " ms · WOFF2 " +
       report.sizes.woff2 + " bytes" + (gaps.length ? " · Uses fallback for " + gaps.join(" ") : "");
   }
 }
 
-async function showFont(job) {
-  if (job.project !== project || job.revision !== revision) return;
+async function showFont(job, {allowEarlier = false} = {}) {
+  if (job.project !== project || (job.revision !== revision && !allowEarlier)) return;
   const activeProject = project;
+  const savedRevision = revision;
   const compiledRevision = job.revision;
   const result = job.result;
   const versioned = (name) => asset(name) + "?revision=" + compiledRevision;
@@ -655,9 +664,9 @@ async function showFont(job) {
   const reference = result.reference ? new FontFace("Reference-" + project + "-" + compiledRevision,
     "url(" + versioned("reference") + ")") : null;
   await Promise.all(reference ? [extracted.load(), reference.load()] : [extracted.load()]);
-  if (project !== activeProject || revision !== compiledRevision) return;
+  if (project !== activeProject || revision !== savedRevision) return;
   clearFont();
-  report = result;
+  report = {...result, revision: compiledRevision};
   if (page) renderRunDetails(page, revision, prompt, {
     compile_queue: (job.started - job.queued) * 1000,
     compile: (job.finished - job.started) * 1000,
@@ -693,6 +702,13 @@ async function showFont(job) {
     el("downloads").append(link);
   }
   renderText();
+}
+
+async function restorePublishedFont(state) {
+  if (state.id !== project || sourceAvailable || !state.last_compiled ||
+      report?.revision === state.last_compiled.revision) return;
+  const job = await request("/v1/jobs/" + state.last_compiled.id);
+  await showFont(job, {allowEarlier: true});
 }
 
 async function compareAutomatic() {
@@ -747,15 +763,17 @@ async function readProject() {
   }
   el("remove").hidden = false;
   showSourceRetention(state);
-  if (sourceAvailable) {
-    const extraction = state.jobs.find((job) => job.kind === "extract");
-    const job = await poll("/v1/jobs/" + extraction.id, "Extraction");
-    if (sourceAvailable) {
-      const reviewed = await request("/v1/projects/" + project + "/glyphs");
-      revision = reviewed.revision;
-      if (sourceAvailable) showRun(job, reviewed);
-    }
+  if (!sourceAvailable) {
+    await restorePublishedFont(state);
+    return;
   }
+  const extraction = state.jobs.find((job) => job.kind === "extract");
+  const job = await poll("/v1/jobs/" + extraction.id, "Extraction");
+  if (!sourceAvailable) return;
+  const reviewed = await request("/v1/projects/" + project + "/glyphs");
+  revision = reviewed.revision;
+  if (!sourceAvailable) return;
+  showRun(job, reviewed);
   const compiled = state.jobs.find((job) => job.kind === "compile");
   if (compiled && compiled.revision === revision) {
     await poll("/v1/jobs/" + compiled.id, "Compilation").then(showFont);
@@ -1047,7 +1065,7 @@ async function editCandidate(method, {box, metrics} = {}) {
 }
 
 async function start(useSample) {
-  const file = el("photo").files[0];
+  const file = useSample ? null : el("photo").files[0];
   if (!useSample && !file) return notice("Select a photo first.", true);
   el("submit").disabled = el("sample").disabled = el("remove").hidden = true;
   project = null;
@@ -1056,6 +1074,9 @@ async function start(useSample) {
   notice("Uploading page…");
   try {
     const footers = [...el("footers").querySelectorAll("input:checked")].map((input) => input.value).join(",");
+    if (!uploadAttempt || uploadAttempt.file !== file || uploadAttempt.footers !== footers) {
+      uploadAttempt = {key: crypto.randomUUID(), file, footers};
+    }
     const data = new FormData();
     data.append("prompt_id", prompt.id);
     data.append("footers", footers);
@@ -1066,7 +1087,10 @@ async function start(useSample) {
     } else {
       data.append("image", file);
     }
-    const created = await request("/v1/projects", {method: "POST", body: data});
+    const created = await request("/v1/projects", {
+      method: "POST", headers: {"Idempotency-Key": uploadAttempt.key}, body: data,
+    });
+    uploadAttempt = null;
     project = created.project_id;
     history.replaceState(null, "", "?project=" + project);
     await readProject();
@@ -1161,7 +1185,7 @@ el("compile").addEventListener("click", async () => {
     await poll(job.status_url, "Compilation").then(showFont);
     if (sourceAvailable) notice("Font compiled. Type a new sentence or download the files.");
   } catch (error) {
-    el("font-status").textContent = error.message;
+    if (!report) el("font-status").textContent = error.message;
     notice(error.message, true);
     el("compile").disabled = !sourceAvailable;
   } finally {

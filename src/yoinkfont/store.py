@@ -26,6 +26,10 @@ class InvalidCrop(ValueError):
     pass
 
 
+class UploadConflict(ValueError):
+    pass
+
+
 CropBox = tuple[int, int, int, int]
 
 
@@ -52,7 +56,8 @@ class Store:
                     revision INTEGER NOT NULL DEFAULT 0, selections TEXT NOT NULL DEFAULT '{}',
                     exclusions TEXT NOT NULL DEFAULT '{}', crop_boxes TEXT NOT NULL DEFAULT '{}',
                     glyph_metrics TEXT NOT NULL DEFAULT '{}', replacements TEXT NOT NULL DEFAULT '{}',
-                    font_settings TEXT NOT NULL DEFAULT '{}', sample_fixture TEXT
+                    font_settings TEXT NOT NULL DEFAULT '{}', sample_fixture TEXT,
+                    upload_key TEXT, upload_fingerprint TEXT
                 );
                 CREATE TABLE IF NOT EXISTS jobs (
                     id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
@@ -76,6 +81,8 @@ class Store:
                 ("projects", "replacements", "TEXT NOT NULL DEFAULT '{}'"),
                 ("projects", "font_settings", "TEXT NOT NULL DEFAULT '{}'"),
                 ("projects", "sample_fixture", "TEXT"),
+                ("projects", "upload_key", "TEXT"),
+                ("projects", "upload_fingerprint", "TEXT"),
                 ("jobs", "revision", "INTEGER NOT NULL DEFAULT 0"),
                 ("jobs", "min_local_contrast", "INTEGER"),
             ):
@@ -86,6 +93,8 @@ class Store:
                        "ON jobs(project, kind, revision) WHERE kind IN ('extract','compile')")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_project_diagnostic_setting "
                        "ON jobs(project, revision, min_local_contrast) WHERE kind='diagnostic'")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS projects_upload_key ON projects(upload_key) "
+                       "WHERE upload_key IS NOT NULL")
             db.execute("DROP INDEX IF EXISTS jobs_project_kind_revision")
             db.execute("DROP INDEX IF EXISTS jobs_project_kind")
 
@@ -105,15 +114,26 @@ class Store:
             db.close()
 
     def create(self, payload: bytes, footers: list[str], sample: bool, *,
-               sample_fixture: str | None = None) -> tuple[str, str]:
+               sample_fixture: str | None = None,
+               upload_retry: tuple[str, str] | None = None) -> tuple[str, str]:
         project_id, job_id = uuid4().hex, uuid4().hex
         now = time()
         with self.connect() as db:
-            db.execute("INSERT INTO projects (id, footers, sample, expires, font_settings, sample_fixture) "
-                       "VALUES (?, ?, ?, ?, ?, ?)",
+            upload_key, fingerprint = upload_retry or (None, None)
+            if upload_key is not None:
+                db.execute("BEGIN IMMEDIATE")
+                existing = db.execute("SELECT projects.id AS project, projects.upload_fingerprint, jobs.id AS job "
+                                      "FROM projects JOIN jobs ON jobs.project=projects.id AND jobs.kind='extract' "
+                                      "WHERE projects.upload_key=?", (upload_key,)).fetchone()
+                if existing:
+                    if existing["upload_fingerprint"] != fingerprint:
+                        raise UploadConflict("This upload key was already used for a different photo or prompt.")
+                    return existing["project"], existing["job"]
+            db.execute("INSERT INTO projects (id, footers, sample, expires, font_settings, sample_fixture, "
+                       "upload_key, upload_fingerprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                        (project_id, json.dumps(footers), sample, now + SOURCE_TTL,
                         json.dumps({"t_kerning": DEFAULT_T_KERNING, "kerning_bundles": DEFAULT_KERNING_BUNDLES}),
-                        sample_fixture))
+                        sample_fixture, upload_key, fingerprint))
             db.execute("INSERT INTO assets VALUES (?, 'upload', ?)", (project_id, payload))
             db.execute("INSERT INTO jobs (id, project, kind, status, queued) VALUES "
                        "(?, ?, 'extract', 'queued', ?)", (job_id, project_id, now))
@@ -121,20 +141,26 @@ class Store:
 
     def project(self, project_id: str):
         with self.connect() as db:
+            db.execute("BEGIN")
             row = db.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
             if row is None:
                 return None
             jobs = db.execute("SELECT id, kind, status, revision FROM jobs WHERE project=? "
                               "AND (kind='extract' OR (kind='compile' AND revision=?)) ORDER BY queued",
                               (project_id, row["revision"])).fetchall()
+            published = db.execute("SELECT id, revision FROM jobs WHERE project=? AND kind='compile' "
+                                   "AND status='succeeded' ORDER BY revision DESC LIMIT 1", (project_id,)).fetchone()
         state = dict(row)
         del state["selections"]
         del state["exclusions"]
         del state["crop_boxes"]
         del state["glyph_metrics"]
         del state["replacements"]
+        del state["upload_key"]
+        del state["upload_fingerprint"]
         state["font_settings"] = json.loads(state["font_settings"])
-        return {**state, "footers": json.loads(row["footers"]), "jobs": [dict(j) for j in jobs]}
+        return {**state, "footers": json.loads(row["footers"]), "jobs": [dict(j) for j in jobs],
+                "last_compiled": dict(published) if published else None}
 
     def job(self, job_id: str):
         with self.connect() as db:
