@@ -14,6 +14,7 @@ let cropPreview;
 let revision = 0;
 let inspectedCrop;
 let inspectedSlot;
+let inspectedJoin;
 let replacementImageUrl;
 let replacementPreviewRequest;
 let savingCrop = false;
@@ -37,6 +38,7 @@ const fontSettings = createFontSettingsEditor(() => ({project, revision}), saveF
 
 function disableCropActions(disabled) {
   for (const button of el("crop-actions").querySelectorAll("button")) button.disabled = disabled;
+  el("keep-joined").disabled = disabled;
   el("replace-glyph").disabled = disabled;
   el("crop-fields").disabled = el("metric-fields").disabled = el("replacement-fields").disabled = disabled;
   fontSettings.setLocked(disabled);
@@ -88,6 +90,8 @@ function reset() {
   fontSettings.setAvailable([]);
   fontSettings.setSaved({});
   el("specimen-kerning").checked = true;
+  el("specimen-alternates").checked = true;
+  el("specimen-ligatures").checked = true;
   clearTimeout(sourceExpiryTimer);
   el("source-retention").hidden = true;
   clearFont();
@@ -171,6 +175,8 @@ function hideSelection() {
   }
   cropPreview = null;
   inspectedSlot = inspectedCrop = null;
+  inspectedJoin = null;
+  el("joined-actions").hidden = el("joined-status").hidden = true;
   el("crop-actions").hidden = el("crop-editor").hidden = el("metrics-editor").hidden = true;
   el("crop").hidden = el("replacement-outline").hidden = el("replacement-actions").hidden = true;
   el("candidates").replaceChildren();
@@ -400,9 +406,57 @@ function showLetterSlots({glyphs, words}, ready, focusCharacter, focusCandidate)
   }
 }
 
+function inspectWord(word, button) {
+  hideSelection();
+  const cut = word.proposed_cut;
+  const crop = page.joinedCrops[word.id];
+  const settings = fontSettings.getSaved();
+  const kept = crop && settings.ligatures?.[crop.pair] === word.id;
+  let description = (word.text || "Unmatched region") + " · " + word.status;
+  if (cut) {
+    const offset = cut.after_index;
+    description += kept ? " · keeping “" + crop.pair + "” joined"
+      : " · proposed cut between “" + word.text[offset] + "” and “" + word.text[offset + 1] + "”";
+  } else if (word.reason) {
+    description += " · " + word.reason;
+  }
+  showBox(crop?.box || word.box, description, button, {
+    baseline: kept ? crop.baseline : undefined, cut: kept ? undefined : cut, magnify: Boolean(cut),
+  });
+  if (!crop) return;
+  const selected = new Set(page.extraction.glyphs.filter((slot) => slot.selected).map((slot) => slot.character));
+  inspectedJoin = {word, button, crop, kept};
+  el("keep-joined").textContent = (kept ? "Remove joined " : "Keep joined ") + crop.pair;
+  el("keep-joined").disabled = savingCrop || compiling;
+  el("joined-actions").hidden = !kept && ![...crop.pair].every((char) => selected.has(char));
+  el("joined-status").textContent = el("joined-actions").hidden
+    ? "Select a separate crop for each letter to keep this join."
+    : kept ? "This pair appears joined when ligatures are enabled."
+      : "Use this connected ink whenever you type “" + crop.pair + "”.";
+  el("joined-status").hidden = false;
+}
+
+async function saveJoinedPair() {
+  if (!inspectedJoin || savingCrop || compiling) return;
+  const {word, button, crop, kept} = inspectedJoin;
+  const settings = fontSettings.getSaved();
+  const ligatures = {...settings.ligatures};
+  if (kept) delete ligatures[crop.pair];
+  else ligatures[crop.pair] = word.id;
+  try {
+    fontSettings.setSaved(await saveFontSettings({...settings, ligatures}));
+    refreshKerningExamples();
+    if (inspectedJoin?.word === word) inspectWord(word, button);
+    notice((kept ? "Removed joined " : "Saved joined ") + crop.pair + ". Compile the font to see the change.");
+  } catch (error) {
+    notice(error.message, true);
+  }
+}
+
 function showRun(job) {
   page = job.result;
   const extraction = page.extraction;
+  page.joinedCrops = extraction.joined_crops || {};
   el("view").value = "original";
   el("view").options[0].textContent = page.perspective_corrected || page.deskew_angle_deg
     ? "Aligned photo" : "Photo";
@@ -432,7 +486,7 @@ function showRun(job) {
   const ready = characters.length;
   el("coverage").textContent = ready + " of " + extraction.glyphs.length + " character slots have candidates.";
   el("compile").disabled = !ready;
-  fontSettings.setAvailable(characters);
+  fontSettings.setAvailable(characters, extraction);
   refreshKerningExamples();
   for (const id of ["lines", "words", "warnings"]) el(id).replaceChildren();
   el("selection").textContent = "Choose a line, word, or letter to locate it on the page.";
@@ -445,18 +499,7 @@ function showRun(job) {
   });
   for (const word of extraction.words) {
     token(el("words"), word.text ?? "Region " + (word.id + 1), word.status !== "proposed",
-      (button) => {
-        hideSelection();
-        const cut = word.proposed_cut;
-        let description = (word.text || "Unmatched region") + " · " + word.status;
-        if (cut) {
-          const offset = cut.after_index;
-          description += " · proposed cut between “" + word.text[offset] + "” and “" + word.text[offset + 1] + "”";
-        } else if (word.reason) {
-          description += " · " + word.reason;
-        }
-        showBox(word.box, description, button, {cut, magnify: Boolean(cut)});
-      });
+      (button) => inspectWord(word, button));
   }
   showLetterSlots(extraction, ready);
   if (extraction.warnings.length) {
@@ -497,6 +540,11 @@ function refreshKerningExamples() {
   el("capital-examples").disabled = !exampleLines(capitalExamples).length;
   el("specimen-kerning-control").hidden =
     !page?.extraction.glyphs.some((slot) => slot.selected) && !Object.keys(report?.kerning || {}).length;
+  el("specimen-alternates-control").hidden =
+    !page?.extraction.glyphs.some((slot) => slot.candidates.length > 1) &&
+    !Object.keys(report?.contextual_alternates || {}).length;
+  el("specimen-ligatures-control").hidden =
+    !Object.keys(report?.ligatures || fontSettings.getSaved().ligatures || {}).length;
 }
 
 function loadExamples(examples) {
@@ -516,6 +564,10 @@ function renderText() {
   }
   const kerning = el("specimen-kerning").checked ? "normal" : "none";
   el("render").style.fontKerning = el("font-draft").style.fontKerning = kerning;
+  const alternates = '"calt" ' + (el("specimen-alternates").checked ? 1 : 0);
+  const ligatures = '"liga" ' + (el("specimen-ligatures").checked ? 1 : 0);
+  el("render").style.fontFeatureSettings = el("font-draft").style.fontFeatureSettings =
+    alternates + ", " + ligatures;
   refreshKerningExamples();
   if (report) {
     const gaps = [...new Set([...el("text").value].filter(
@@ -781,7 +833,7 @@ function applyGlyphEdit(reviewed, character, candidate) {
     page.extraction = reviewed;
     const characters = reviewed.glyphs.filter((slot) => slot.selected).map((slot) => slot.character);
     const count = characters.length;
-    fontSettings.setAvailable(characters);
+    fontSettings.setAvailable(characters, reviewed);
     refreshKerningExamples();
     el("coverage").textContent = count + " of " + reviewed.glyphs.length + " character slots have candidates.";
     showLetterSlots(reviewed, count > 0, character, candidate);
@@ -910,6 +962,7 @@ el("upload").addEventListener("submit", (event) => { event.preventDefault(); sta
 el("sample").addEventListener("click", () => start(true));
 el("view").addEventListener("change", showSourceView);
 el("mask").addEventListener("load", drawCrop);
+el("keep-joined").addEventListener("click", saveJoinedPair);
 el("adjust-crop").addEventListener("click", prepareCropEditor);
 el("crop-editor").addEventListener("input", updateCropPreview);
 el("crop-editor").addEventListener("submit", (event) => {
@@ -966,6 +1019,8 @@ el("full-character-set").addEventListener("click", () => {
 });
 el("size").addEventListener("change", renderText);
 el("specimen-kerning").addEventListener("change", renderText);
+el("specimen-alternates").addEventListener("change", renderText);
+el("specimen-ligatures").addEventListener("change", renderText);
 el("compile").addEventListener("click", async () => {
   if (compiling || savingCrop) return;
   compiling = true;

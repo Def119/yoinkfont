@@ -90,14 +90,10 @@ def checked_bundle(glyphs, mapping, advances, leading, requested):
     if not requested or not names:
         return results
     try:
-        left = glyph_path(glyphs[left_name])
-        if leading != "T":
-            overhang = outline_overhang(leading, left)
-            if overhang < 35:
-                return results
-            if leading == "q":
-                requested = max(requested, -floor(overhang))
-        keepout = op(left, stroke_path(left, MIN_INK_CLEARANCE), PathOp.UNION)
+        geometry = clearance_geometry(glyphs[left_name], leading, requested)
+        if geometry is None:
+            return results
+        keepout, requested = geometry
     except PathOpsError:
         return results
 
@@ -109,6 +105,30 @@ def checked_bundle(glyphs, mapping, advances, leading, requested):
             # Keep the unadjusted pair if its outline cannot be checked.
             continue
     return results
+
+
+def clearance_geometry(glyph, leading, requested):
+    left = glyph_path(glyph)
+    if leading != "T":
+        overhang = outline_overhang(leading, left)
+        if overhang < 35:
+            return None
+        if leading == "q":
+            requested = max(requested, -floor(overhang))
+    return op(left, stroke_path(left, MIN_INK_CLEARANCE), PathOp.UNION), requested
+
+
+def variant_kerning(left, right, leading, advance, requested):
+    if not requested:
+        return 0
+    try:
+        geometry = clearance_geometry(left, leading, requested)
+        if geometry is None:
+            return 0
+        keepout, amount = geometry
+        return cleared_adjustment(keepout, glyph_path(right), advance, amount)
+    except PathOpsError:
+        return 0
 
 
 def automatic_kerning(glyphs, mapping, advances, settings):

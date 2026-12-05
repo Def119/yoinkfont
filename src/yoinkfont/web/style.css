@@ -106,8 +106,12 @@ summary { cursor: pointer; margin-top: 12px; }
 #font-draft-status { margin: 0; }
 .specimen-text-row { margin-top: 8px; }
 .specimen-options { display: flex; align-items: center; flex-wrap: wrap; gap: 16px; }
-#kerning-tools { border-top: 1px solid var(--border); margin-top: 12px; }
-#kerning-tools summary { font-weight: 600; }
+#kerning-tools, #contextual-tools { border-top: 1px solid var(--border); margin-top: 12px; }
+#kerning-tools summary, #contextual-tools summary { font-weight: 600; }
+.contextual-choice { margin: 8px 0; }
+#contextual-tools select { width: 100%; }
+#contextual-off { font-feature-settings: "calt" 0; }
+#contextual-on { font-feature-settings: "calt" 1; }
 #kern-bundle { margin-top: 12px; padding: 12px 0 4px; border-bottom: 1px solid var(--border); }
 .bundle-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-bottom: 8px; }
 .bundle-controls label > * { display: block; margin-top: 4px; }

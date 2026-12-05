@@ -16,8 +16,10 @@ from fontTools.ttLib.tables._g_l_y_f import Glyph
 from PIL import Image, ImageOps
 import vtracer
 
+from .alternates import contextual_crops
 from .font_style import CAP_HEIGHT_ANCHORS, align_capital, cap_height_guide, line_metrics, style_glyph
-from .kerning import automatic_kerning
+from .kerning import automatic_kerning, variant_kerning
+from .ligatures import joined_crops
 
 
 DEFAULT_SIDEBEARING = 35
@@ -116,8 +118,12 @@ def trace_selection(mask_png, extraction, selected, characters=None):
     needs_page = any("replacement" not in candidate for candidate in active.values())
     crops = read_crops(mask_png, page_candidates(extraction, selected)) if needs_page else {}
     scale = font_scale(crops) if crops else 1
+    return trace_candidates(active, crops, scale)
+
+
+def trace_candidates(candidates, crops, scale):
     outlines = {}
-    for char, candidate in active.items():
+    for char, candidate in candidates.items():
         if "replacement" in candidate:
             glyph = replacement_outline(candidate)
         elif char in crops:
@@ -166,22 +172,87 @@ def preview_glyph_metrics(mask_png: bytes, extraction: dict, character: str, can
     return {"saved": reference, "draft": draft}
 
 
-def pair_kerning(font, mapping, advances, pairs):
+def layout_features(font, mapping, advances, glyphs, variants, substitutions, ligatures, bundles, settings):
+    manual = settings.get("kerning", {})
+    pairs = {pair: amount for bundle in bundles.values() for pair, amount in bundle.items()}
+    pairs.update(manual)
+    bundle_amounts = {"T": settings.get("t_kerning", 0), **settings.get("kerning_bundles", {})}
     applied = {}
-    rules = []
+    kern = []
     for pair, adjustment in sorted(pairs.items()):
         left, right = (mapping.get(ord(char)) for char in pair)
         if left is None or right is None:
             continue
-        # Keep a positive advance even if the first glyph's metrics were edited later.
-        amount = max(1 - advances[left][0], adjustment)
-        if amount:
-            applied[pair] = amount
-            rules.append(f"pos {left} {right} {amount};")
-    if rules:
-        features = "languagesystem DFLT dflt; languagesystem latn dflt; feature kern { "
-        addOpenTypeFeaturesFromString(font, features + " ".join(rules) + " } kern;")
+        followers = (right, substitutions[pair]) if pair in substitutions else (right,)
+        for first in (left, *variants.get(pair[0], ())):
+            for second in followers:
+                amount = adjustment
+                if (first, second) != (left, right) and pair not in manual:
+                    amount = variant_kerning(glyphs[first], glyphs[second], pair[0], advances[first][0],
+                                             bundle_amounts.get(pair[0], 0))
+                amount = max(1 - advances[first][0], amount)
+                if amount:
+                    kern.append(f"pos {first} {second} {amount};")
+                    if (first, second) == (left, right):
+                        applied[pair] = amount
+    calt = []
+    for pair, alternate in substitutions.items():
+        first, second = (mapping[ord(char)] for char in pair)
+        preceding = " ".join((first, *variants.get(pair[0], ())))
+        calt.append(f"sub [{preceding}] {second}' by {alternate};")
+    liga = []
+    for pair, joined in ligatures.items():
+        first, second = (mapping[ord(char)] for char in pair)
+        liga.append(f"sub {first} {second} by {joined};")
+    if kern or calt or liga:
+        features = "languagesystem DFLT dflt; languagesystem latn dflt; "
+        for tag, rules in (("kern", kern), ("liga", liga), ("calt", calt)):
+            if rules:
+                features += f"feature {tag} {{ " + " ".join(rules) + f" }} {tag}; "
+        addOpenTypeFeaturesFromString(font, features)
     return applied
+
+
+def contextual_outlines(mask, extraction, rules, mapping, scale, guide, settings, glyphs, advances):
+    resolved = contextual_crops(extraction, rules)
+    candidates = {(pair[1], candidate["id"]): candidate for pair, candidate in resolved.items()
+                  if all(ord(char) in mapping for char in pair)}
+    photo_crops = {key: crop for key, crop in candidates.items() if "replacement" not in crop}
+    outlines = trace_candidates(candidates, read_crops(mask, photo_crops) if photo_crops else {}, scale)
+    names = {}
+    variants = {}
+    for (character, candidate_id), glyph in outlines.items():
+        metrics = candidates[character, candidate_id].get("metrics", {})
+        align_capital(glyph, character, metrics, guide)
+        advance = measure_glyph(glyph, metrics, character)
+        glyph, advance, _ = style_glyph(glyph, advance, settings)
+        forms = variants.setdefault(character, [])
+        name = f"{mapping[ord(character)]}.alt{len(forms) + 1}"
+        forms.append(name)
+        names[character, candidate_id] = name
+        glyphs[name] = glyph
+        advances[name] = (advance, glyph.xMin)
+    substitutions = {pair: names[pair[1], candidate["id"]] for pair, candidate in resolved.items()
+                     if all(ord(char) in mapping for char in pair) and (pair[1], candidate["id"]) in names}
+    return variants, substitutions
+
+
+def ligature_outlines(mask, extraction, rules, mapping, scale, settings, glyphs, advances):
+    detected = joined_crops(mask, extraction, rules)
+    crops = {pair: detected[word] for pair, word in sorted(rules.items())
+             if detected.get(word, {}).get("pair") == pair and all(ord(char) in mapping for char in pair)}
+    if not crops:
+        return {}
+    outlines = trace_candidates(crops, read_crops(mask, crops), scale)
+    substitutions = {}
+    for pair, glyph in outlines.items():
+        name = "_".join(mapping[ord(char)] for char in pair)
+        advance = measure_glyph(glyph, {}, pair)
+        glyph, advance, _ = style_glyph(glyph, advance, settings)
+        glyphs[name] = glyph
+        advances[name] = (advance, glyph.xMin)
+        substitutions[pair] = name
+    return substitutions
 
 
 def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sample", *,
@@ -191,7 +262,9 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
     selected = selected_crops(extraction)
     if not selected:
         raise ValueError("No usable letters are available to compile.")
-    outlines = trace_selection(mask_png, extraction, selected)
+    crops = read_crops(mask_png, page_candidates(extraction, selected))
+    scale = font_scale(crops) if crops else 1
+    outlines = trace_candidates(selected, crops, scale)
     guide = cap_height_guide(outlines, selected, settings)
     cap_alignment = {"guide": guide, "manual": [], "skipped": []}
     glyphs = {name: TTGlyphPen(None).glyph() for name in (".notdef", "space")}
@@ -214,6 +287,11 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
         mapping[ord(char)] = name
     if len(mapping) == 1:
         raise ValueError("The selected letters have no traceable outlines.")
+    rules = settings.get("contextual_alternates", {})
+    variants, substitutions = contextual_outlines(mask_png, extraction, rules, mapping, scale, guide, settings,
+                                                   glyphs, advances)
+    ligature_rules = settings.get("ligatures", {})
+    ligatures = ligature_outlines(mask_png, extraction, ligature_rules, mapping, scale, settings, glyphs, advances)
     ascender = max(800, *(g.yMax for g in glyphs.values() if g.numberOfContours))
     descender = min(-250, *(g.yMin for g in glyphs.values() if g.numberOfContours))
     line_ascent, line_descent, gap = line_metrics(ascender, descender, settings.get("line_height_percent", 100))
@@ -234,9 +312,8 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
                      sCapHeight=guide or 0)
     builder.setupPost(italicAngle=-slant)
     bundles = automatic_kerning(glyphs, mapping, advances, settings)
-    pairs = {pair: amount for bundle in bundles.values() for pair, amount in bundle.items()}
-    pairs.update(settings.get("kerning", {}))
-    applied_kerning = pair_kerning(builder.font, mapping, advances, pairs)
+    applied_kerning = layout_features(builder.font, mapping, advances, glyphs, variants, substitutions, ligatures,
+                                      bundles, settings)
     builder.font.recalcTimestamp = False
     assets = {}
     for extension in formats:
@@ -255,6 +332,9 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
         "kerning": applied_kerning,
         "kerning_bundle": bundles.get("T", {}),
         "kerning_bundles": bundles,
+        "contextual_alternates": {pair: rules[pair] for pair in substitutions},
+        "inactive_contextual_alternates": sorted(set(rules) - substitutions.keys()),
+        "ligatures": {pair: ligature_rules[pair] for pair in ligatures},
         "cap_alignment": cap_alignment,
         "line_height_units": line_ascent - line_descent + gap,
         "weight_limited": weight_limited,

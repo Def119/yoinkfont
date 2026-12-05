@@ -1,3 +1,5 @@
+import {createContextualEditor} from "./contextual-editor.js";
+
 export function createFontSettingsEditor(getProject, saveSettings) {
   const open = document.getElementById("adjust-font");
   const editor = document.getElementById("font-settings-editor");
@@ -28,6 +30,7 @@ export function createFontSettingsEditor(getProject, saveSettings) {
   const defaults = {T: -80, f: -80, r: -80, I: -60, L: -60, P: -80, q: -160, F: -60, V: -60, W: -50, Y: -60};
   const exampleFollowers = {T: "o", f: "o", r: "o", L: "T", q: "u"};
   const pair = () => left.value + right.value;
+  const contextual = createContextualEditor(() => schedule(0));
   let saved = {};
   let kerning = {};
   let appliedKerning = {};
@@ -50,6 +53,7 @@ export function createFontSettingsEditor(getProject, saveSettings) {
     capHeight.value = settings.cap_height_units ?? "";
     capTools.hidden = !alignCaps.checked;
     kerning = {...settings.kerning};
+    contextual.setRules(settings.contextual_alternates);
     bundleAmounts = {T: settings.t_kerning ?? 0, ...settings.kerning_bundles};
     readBundle();
     readPair();
@@ -63,7 +67,8 @@ export function createFontSettingsEditor(getProject, saveSettings) {
     return {...Object.fromEntries(inputs.map((input) => [input.name, input.valueAsNumber])),
       align_capitals: alignCaps.checked,
       cap_height_units: capHeight.validity.valid && capHeight.value ? capHeight.valueAsNumber : null,
-      t_kerning: T, kerning_bundles, kerning};
+      t_kerning: T, kerning_bundles, kerning, contextual_alternates: contextual.rules(),
+      ligatures: saved.ligatures || {}};
   }
 
   function readBundle() {
@@ -157,12 +162,15 @@ export function createFontSettingsEditor(getProject, saveSettings) {
   function sameAsSaved(settings) {
     const savedPairs = saved.kerning || {};
     const savedBundles = {T: saved.t_kerning, ...saved.kerning_bundles};
+    const savedAlternates = saved.contextual_alternates || {};
     return inputs.every(({name, defaultValue}) => settings[name] === (saved[name] ?? Number(defaultValue))) &&
       settings.align_capitals === (saved.align_capitals ?? false) &&
       settings.cap_height_units === (saved.cap_height_units ?? null) &&
       Object.keys(defaults).every((key) => (bundleAmounts[key] ?? 0) === (savedBundles[key] ?? 0)) &&
       Object.keys(settings.kerning).length === Object.keys(savedPairs).length &&
-      Object.entries(settings.kerning).every(([key, value]) => savedPairs[key] === value);
+      Object.entries(settings.kerning).every(([key, value]) => savedPairs[key] === value) &&
+      Object.keys(settings.contextual_alternates).length === Object.keys(savedAlternates).length &&
+      Object.entries(settings.contextual_alternates).every(([key, value]) => savedAlternates[key] === value);
   }
 
   function abortPreview() {
@@ -223,6 +231,8 @@ export function createFontSettingsEditor(getProject, saveSettings) {
         appliedKerning = JSON.parse(response.headers.get("X-Yoinkfont-Kerning") || "{}");
         bundleKerning = JSON.parse(response.headers.get("X-Yoinkfont-Kerning-Bundles") || "{}");
         const caps = JSON.parse(response.headers.get("X-Yoinkfont-Cap-Alignment") || "{}");
+        contextual.preview(draft.style.fontFamily,
+          JSON.parse(response.headers.get("X-Yoinkfont-Contextual-Alternates") || "{}"));
         if (settings.align_capitals) {
           capStatus.textContent = caps.guide
             ? (settings.cap_height_units === null ? "Estimated guide " : "Guide ") + caps.guide + " units." +
@@ -256,6 +266,7 @@ export function createFontSettingsEditor(getProject, saveSettings) {
     inputs[0].focus({preventScroll: true});
   });
   editor.addEventListener("input", (event) => {
+    if (contextual.contains(event.target)) return;
     if (event.target === left || event.target === right || event.target === bundleLetter) return;
     if (event.target === amount) editPair();
     if (event.target === alignCaps) capTools.hidden = !alignCaps.checked;
@@ -307,8 +318,10 @@ export function createFontSettingsEditor(getProject, saveSettings) {
 
   return {
     close,
+    getSaved() { return saved; },
     setSaved(settings) { saved = settings; },
-    setAvailable(characters) {
+    setAvailable(characters, extraction) {
+      contextual.setReview(extraction);
       available = characters.length > 0;
       open.disabled = !available || fields.disabled;
       if (!available) close();

@@ -10,10 +10,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .alternates import contextual_crops
 from .compiler import compile_font, preview_glyph_metrics
 from .fixture import sample_page
 from .font_style import MAX_CAP_HEIGHT, MIN_CAP_HEIGHT
 from .kerning import DEFAULT_KERNING_BUNDLES, bundle_pair, inherit_kerning_bundles
+from .ligatures import joined_crops
 from .preprocess import MAX_BYTES
 from .prompts import PROMPT_ID, expected_text, manifest
 from .replacement import DRAWING_BYTES, IMAGE_BYTES, drawing_ink, image_ink, replacement_vector
@@ -45,6 +47,8 @@ class CandidateMetrics(CandidateSelection):
 
 KerningPair = Annotated[str, Field(min_length=2, max_length=2, pattern=r"^[!-~]{2}$")]
 KerningAmount = Annotated[StrictInt, Field(ge=-200, le=200)]
+ContextPair = Annotated[str, Field(min_length=2, max_length=2, pattern=r"^[A-Za-z]{2}$")]
+ContextCrop = Annotated[str, Field(min_length=1, max_length=64)]
 
 
 class FontSettings(BaseModel):
@@ -59,6 +63,8 @@ class FontSettings(BaseModel):
     t_kerning: KerningAmount | None = None
     kerning_bundles: dict[str, KerningAmount] | None = None
     kerning: dict[KerningPair, KerningAmount] = Field(default_factory=dict, max_length=128)
+    contextual_alternates: dict[ContextPair, ContextCrop] = Field(default_factory=dict, max_length=64)
+    ligatures: dict[ContextPair, Annotated[StrictInt, Field(ge=0)]] = Field(default_factory=dict, max_length=64)
 
     @field_validator("kerning")
     @classmethod
@@ -145,10 +151,18 @@ def create_app(store: Store | None = None) -> FastAPI:
         result = database.glyphs(project_id)
         if result is None:
             raise HTTPException(409, "The extraction is not ready.")
+        if any(word.get("proposed_cut") for word in result["words"]):
+            mask = database.asset(project_id, "mask")
+            if mask is not None:
+                result["joined_crops"] = joined_crops(mask, result)
         return public_review(result)
 
     @app.patch("/v1/projects/{project_id}/settings")
     def save_font_settings(project_id: str, edit: FontSettingsEdit):
+        if edit.settings.contextual_alternates or edit.settings.ligatures:
+            project, reviewed, mask = preview_source(project_id, edit.revision)
+            check_contextual_choices(project, reviewed, edit.settings.contextual_alternates)
+            check_ligature_choices(project, reviewed, mask, edit.settings.ligatures)
         try:
             return database.set_font_settings(project_id, edit.revision, edit.settings.model_dump(exclude_defaults=True))
         except LookupError as exc:
@@ -172,9 +186,28 @@ def create_app(store: Store | None = None) -> FastAPI:
             raise HTTPException(410, "The ink mask is no longer available.")
         return project, reviewed, mask
 
+    def check_contextual_choices(project, reviewed, rules):
+        saved = project["font_settings"].get("contextual_alternates", {})
+        changed = {pair: crop for pair, crop in rules.items() if saved.get(pair) != crop}
+        unavailable = changed.keys() - contextual_crops(reviewed, changed).keys()
+        if unavailable:
+            pair = min(unavailable)
+            raise HTTPException(422, f"Choose an available alternate crop for “{pair}”.")
+
+    def check_ligature_choices(project, reviewed, mask, rules):
+        saved = project["font_settings"].get("ligatures", {})
+        changed = {pair: word for pair, word in rules.items() if saved.get(pair) != word}
+        crops = joined_crops(mask, reviewed, changed)
+        available = {slot["character"] for slot in reviewed["glyphs"] if slot["selected"]}
+        for pair, word in changed.items():
+            if crops.get(word, {}).get("pair") != pair or not available.issuperset(pair):
+                raise HTTPException(422, f"Choose a detected join for “{pair}” with both letters available separately.")
+
     @app.post("/v1/projects/{project_id}/settings/preview")
     def preview_font_settings(project_id: str, edit: FontSettingsEdit):
         project, reviewed, mask = preview_source(project_id, edit.revision)
+        check_contextual_choices(project, reviewed, edit.settings.contextual_alternates)
+        check_ligature_choices(project, reviewed, mask, edit.settings.ligatures)
         settings = inherit_kerning_bundles(edit.settings.model_dump(exclude_defaults=True), project["font_settings"])
         try:
             assets, report = compile_font(
@@ -189,6 +222,7 @@ def create_app(store: Store | None = None) -> FastAPI:
             "X-Yoinkfont-Kerning-Bundle": json.dumps(report["kerning_bundle"], separators=(",", ":")),
             "X-Yoinkfont-Kerning-Bundles": json.dumps(report["kerning_bundles"], separators=(",", ":")),
             "X-Yoinkfont-Cap-Alignment": json.dumps(report["cap_alignment"], separators=(",", ":")),
+            "X-Yoinkfont-Contextual-Alternates": json.dumps(report["contextual_alternates"], separators=(",", ":")),
             "X-Content-Type-Options": "nosniff",
         })
 

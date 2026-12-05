@@ -16,7 +16,7 @@ from yoinkfont.kerning import DEFAULT_KERNING_BUNDLES
 from yoinkfont.preprocess import png
 from yoinkfont.store import Store
 from yoinkfont.worker import run_next
-from test_core import alternate_x_fixture, damaged_x_fixture
+from test_core import alternate_x_fixture, damaged_x_fixture, quick_join_fixture
 
 
 def test_sample_uses_normal_upload_job_and_exports_both_formats(tmp_path):
@@ -805,3 +805,115 @@ def test_opt_in_capital_alignment_matches_preview_and_respects_manual_scale(tmp_
                 assert font["OS/2"].sCapHeight == expected["OS/2"].sCapHeight == 760
                 for character in "LTCl":
                     assert geometry(font, character) == geometry(expected, character)
+
+
+def test_reviewed_join_exports_a_reversible_ligature(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        photo, _ = quick_join_fixture(detached_dot=True)
+        uploaded = client.post("/v1/projects", files={"image": ("photo.png", photo, "image/png")}).json()
+        assert run_next(store)
+        base = "/v1/projects/" + uploaded["project_id"]
+        review = client.get(base + "/glyphs").json()
+        word = next(word for word in review["words"] if word["text"] == "quick")
+        crop = review["joined_crops"][str(word["id"])]
+        assert crop["pair"] == "ck"
+        assert word["box"][0] < crop["box"][0] < word["proposed_cut"]["x"] < crop["box"][2]
+
+        settings_url = base + "/settings"
+        approved = {"ligatures": {"ck": word["id"]}}
+        wrong_pair = {"ligatures": {"ic": word["id"]}}
+        assert client.patch(settings_url, json={"revision": 0, "settings": wrong_pair}).status_code == 422
+        saved = client.patch(settings_url, json={"revision": 0, "settings": approved}).json()
+        assert saved["revision"] == 1
+        assert client.get(base).json()["font_settings"]["ligatures"] == approved["ligatures"]
+        assert client.patch(settings_url, json={"revision": 0, "settings": {}}).status_code == 409
+        draft = client.post(settings_url + "/preview", json={"revision": 1, "settings": approved})
+        assert draft.status_code == 200
+        queued = client.post(base + "/compile?revision=1").json()
+        assert run_next(store)
+        assert client.get(queued["status_url"]).json()["result"]["ligatures"] == approved["ligatures"]
+        exports = [client.get(base + "/assets/" + ext).content for ext in ("ttf", "woff2")]
+        outlines = []
+        for data in [draft.content, *exports]:
+            with TTFont(BytesIO(data)) as font:
+                cmap = font.getBestCmap()
+                first, second = (cmap[ord(char)] for char in "ck")
+                gsub = font["GSUB"].table
+                feature = next(record.Feature for record in gsub.FeatureList.FeatureRecord if record.FeatureTag == "liga")
+                lookup = gsub.LookupList.Lookup[feature.LookupListIndex[0]]
+                record = lookup.SubTable[0].ligatures[first][0]
+                assert lookup.LookupType == 4 and record.Component == [second]
+                assert record.LigGlyph not in cmap.values()
+                glyph = font["glyf"][record.LigGlyph]
+                assert glyph.numberOfContours and glyph.yMin <= 10
+                outlines.append(list(glyph.coordinates))
+        assert outlines[0] == outlines[1] == outlines[2]
+
+        assert client.patch(settings_url, json={"revision": 1, "settings": {}}).json()["revision"] == 2
+        queued = client.post(base + "/compile?revision=2").json()
+        assert run_next(store)
+        assert client.get(queued["status_url"]).json()["result"]["ligatures"] == {}
+        with TTFont(BytesIO(client.get(base + "/assets/ttf").content)) as font:
+            assert "GSUB" not in font
+
+
+def test_contextual_alternates_preview_export_and_keep_manual_pair_spacing(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        image = client.get("/v1/sample").content
+        upload = client.post("/v1/projects", files={"image": ("page.png", image, "image/png")}).json()
+        assert run_next(store)
+        base = "/v1/projects/" + upload["project_id"]
+        slots = {slot["character"]: slot for slot in client.get(base + "/glyphs").json()["glyphs"]}
+        alternate = next(crop["id"] for crop in slots["o"]["candidates"] if crop["id"] != slots["o"]["selected"])
+        state = client.get(base).json()
+        settings = {"contextual_alternates": {"To": alternate}, "kerning": {"To": -70}}
+        url = base + "/settings"
+        invalid = {"revision": 0, "settings": {"contextual_alternates": {"To": slots["o"]["selected"]}}}
+        assert client.patch(url, json=invalid).status_code == 422
+        assert client.post(url + "/preview", json=invalid).status_code == 422
+        preview = client.post(url + "/preview", json={"revision": 0, "settings": settings})
+        assert preview.status_code == 200, preview.text
+        assert json.loads(preview.headers["X-Yoinkfont-Contextual-Alternates"]) == {"To": alternate}
+        assert client.get(base).json() == state
+
+        def layout(data):
+            with TTFont(BytesIO(data)) as font:
+                cmap = font.getBestCmap()
+                assert cmap[ord("o")] == "uni006F"
+                name = "uni006F.alt1"
+                assert name not in cmap.values()
+                assert font["GSUB"].table.FeatureList.FeatureRecord[0].FeatureTag == "calt"
+                shifts = {}
+                for lookup in font["GPOS"].table.LookupList.Lookup:
+                    for subtable in lookup.SubTable:
+                        if "uni0054" in subtable.Coverage.glyphs:
+                            index = subtable.Coverage.glyphs.index("uni0054")
+                            shifts.update({record.SecondGlyph: record.Value1.XAdvance
+                                           for record in subtable.PairSet[index].PairValueRecord})
+                assert shifts["uni006F"] == shifts[name] == -70
+                glyph = font["glyf"][name]
+                return list(glyph.getCoordinates(font["glyf"])[0]), font["hmtx"][name]
+
+        draft_layout = layout(preview.content)
+        saved = client.patch(url, json={"revision": 0, "settings": settings})
+        assert saved.json()["revision"] == 1
+        assert client.get(base).json()["font_settings"]["contextual_alternates"] == {"To": alternate}
+        queued = client.post(base + "/compile?revision=1").json()
+        assert run_next(store)
+        assert client.get(queued["status_url"]).json()["result"]["contextual_alternates"] == {"To": alternate}
+        for extension in ("ttf", "woff2"):
+            assert layout(client.get(base + f"/assets/{extension}?revision=1").content) == draft_layout
+
+        excluded = client.delete(base + f"/glyphs/111/alternates/{alternate}?revision=1")
+        assert excluded.json()["revision"] == 2
+        queued = client.post(base + "/compile?revision=2").json()
+        assert run_next(store)
+        report = client.get(queued["status_url"]).json()["result"]
+        assert report["contextual_alternates"] == {}
+        assert report["inactive_contextual_alternates"] == ["To"]
+        assert report["kerning"]["To"] == -70
+        with TTFont(BytesIO(client.get(base + "/assets/ttf?revision=2").content)) as font:
+            assert "GSUB" not in font
+        assert client.get(base).json()["font_settings"]["contextual_alternates"] == {"To": alternate}
