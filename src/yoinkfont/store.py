@@ -11,7 +11,7 @@ from uuid import uuid4
 from PIL import Image, ImageOps
 
 from .extract import rests_on_baseline
-from .kerning import DEFAULT_T_KERNING, inherit_t_kerning
+from .kerning import DEFAULT_KERNING_BUNDLES, DEFAULT_T_KERNING, inherit_kerning_bundles
 
 
 SOURCE_TTL = 24 * 60 * 60
@@ -101,7 +101,7 @@ class Store:
         with self.connect() as db:
             db.execute("INSERT INTO projects (id, footers, sample, expires, font_settings) VALUES (?, ?, ?, ?, ?)",
                        (project_id, json.dumps(footers), sample, now + SOURCE_TTL,
-                        json.dumps({"t_kerning": DEFAULT_T_KERNING})))
+                        json.dumps({"t_kerning": DEFAULT_T_KERNING, "kerning_bundles": DEFAULT_KERNING_BUNDLES})))
             db.execute("INSERT INTO assets VALUES (?, 'upload', ?)", (project_id, payload))
             db.execute("INSERT INTO jobs (id, project, kind, status, queued) VALUES "
                        "(?, ?, 'extract', 'queued', ?)", (job_id, project_id, now))
@@ -275,7 +275,7 @@ class Store:
             if not ready:
                 raise ValueError("The extraction is not ready.")
             saved = json.loads(state["font_settings"])
-            settings = inherit_t_kerning(settings, saved)
+            settings = inherit_kerning_bundles(settings, saved)
             if settings != saved:
                 revision += 1
                 db.execute("UPDATE projects SET revision=?, font_settings=? WHERE id=?",

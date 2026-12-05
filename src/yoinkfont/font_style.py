@@ -1,8 +1,49 @@
 from math import radians, tan
+from statistics import median
+from string import ascii_uppercase
 
+from fontTools.misc.roundTools import otRound
 from fontTools.pens.cu2quPen import Cu2QuPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from pathops import LineCap, LineJoin, Path, PathOp, PathOpsError, op, simplify
+
+
+CAP_HEIGHT_ANCHORS = "EFHILT"
+MIN_CAP_HEIGHT = 400
+MAX_CAP_HEIGHT = 1600
+
+
+def cap_height_guide(outlines, candidates, settings):
+    if not settings.get("align_capitals"):
+        return None
+    if settings.get("cap_height_units") is not None:
+        return settings["cap_height_units"]
+    heights = []
+    for character in CAP_HEIGHT_ANCHORS:
+        if character not in outlines or candidates[character].get("review_reason"):
+            continue
+        glyph = outlines[character]
+        glyph.recalcBounds(None)
+        if MIN_CAP_HEIGHT <= glyph.yMax <= MAX_CAP_HEIGHT:
+            heights.append(glyph.yMax)
+    return otRound(median(heights)) if len(heights) >= 3 else None
+
+
+def align_capital(glyph, character, metrics, guide):
+    if guide is None or character not in ascii_uppercase:
+        return None
+    if "scale_percent" in metrics:
+        return "manual"
+    glyph.recalcBounds(None)
+    # Round and pointed tops can extend slightly past the flat-cap guide.
+    target = guide + (max(4, otRound(guide * .012)) if character in "ACGOQS" else 0)
+    if glyph.yMax <= 0 or not .75 <= target / glyph.yMax <= 1.25:
+        return "skipped"
+    scale = target / glyph.yMax
+    for index, (x, y) in enumerate(glyph.coordinates):
+        if y > 0:
+            glyph.coordinates[index] = (x, otRound(y * scale))
+    return None
 
 
 def contour_counts(path):

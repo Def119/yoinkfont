@@ -5,7 +5,7 @@ from pathlib import Path
 from .compiler import compile_font
 from .extract import extract_page
 from .fixture import sample_page
-from .kerning import DEFAULT_T_KERNING
+from .kerning import DEFAULT_KERNING_BUNDLES, DEFAULT_T_KERNING
 from .preprocess import MAX_BYTES, prepare_page
 from .prompts import FOOTERS, expected_text
 
@@ -32,7 +32,10 @@ def main():
             photo, _ = sample_page(args.footer)
         images, metadata = prepare_page(photo)
         extraction = extract_page(images["mask"], expected_text(args.footer))
-        assets, report = compile_font(images["mask"], extraction, settings={"t_kerning": args.t_kerning})
+        assets, report = compile_font(
+            images["mask"], extraction,
+            settings={"t_kerning": args.t_kerning, "kerning_bundles": DEFAULT_KERNING_BUNDLES},
+        )
         args.out.mkdir(parents=True, exist_ok=True)
         for extension, data in assets.items():
             (args.out / f"yoinkfont.{extension}").write_bytes(data)

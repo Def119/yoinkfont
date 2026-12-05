@@ -16,8 +16,8 @@ from fontTools.ttLib.tables._g_l_y_f import Glyph
 from PIL import Image, ImageOps
 import vtracer
 
-from .font_style import line_metrics, style_glyph
-from .kerning import t_bundle
+from .font_style import CAP_HEIGHT_ANCHORS, align_capital, cap_height_guide, line_metrics, style_glyph
+from .kerning import automatic_kerning
 
 
 DEFAULT_SIDEBEARING = 35
@@ -111,23 +111,41 @@ def replacement_outline(candidate: dict):
     return glyph
 
 
+def trace_selection(mask_png, extraction, selected, characters=None):
+    active = selected if characters is None else {char: crop for char, crop in selected.items() if char in characters}
+    needs_page = any("replacement" not in candidate for candidate in active.values())
+    crops = read_crops(mask_png, page_candidates(extraction, selected)) if needs_page else {}
+    scale = font_scale(crops) if crops else 1
+    outlines = {}
+    for char, candidate in active.items():
+        if "replacement" in candidate:
+            glyph = replacement_outline(candidate)
+        elif char in crops:
+            crop, baseline = crops[char]
+            glyph = trace_glyph(crop, scale, baseline)
+        else:
+            continue
+        if glyph.numberOfContours:
+            outlines[char] = glyph
+    return outlines
+
+
 def preview_glyph_metrics(mask_png: bytes, extraction: dict, character: str, candidate: dict,
                           metrics: dict[str, int], settings: dict | None = None) -> dict:
-    if "replacement" in candidate:
-        original = replacement_outline(candidate)
-    else:
-        selected = selected_crops(extraction)
-        selected[character] = candidate
-        crops = read_crops(mask_png, page_candidates(extraction, selected))
-        if character not in crops:
-            raise ValueError("The crop has no traceable ink.")
-        crop, baseline = crops[character]
-        original = trace_glyph(crop, font_scale(crops), baseline)
-    if original.numberOfContours == 0:
+    settings = settings or {}
+    selected = selected_crops(extraction)
+    selected[character] = candidate
+    use_guide = settings.get("align_capitals") and character.isupper()
+    include = character + CAP_HEIGHT_ANCHORS if use_guide and settings.get("cap_height_units") is None else character
+    outlines = trace_selection(mask_png, extraction, selected, include)
+    if character not in outlines:
         raise ValueError("The crop has no traceable outline.")
+    original = outlines[character]
+    guide = cap_height_guide(outlines, selected, settings) if use_guide else None
 
     def outline(glyph_metrics):
         glyph = deepcopy(original)
+        align_capital(glyph, character, glyph_metrics, guide)
         advance = measure_glyph(glyph, glyph_metrics, character)
         if settings:
             glyph, advance, _ = style_glyph(glyph, advance, settings)
@@ -173,24 +191,20 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
     selected = selected_crops(extraction)
     if not selected:
         raise ValueError("No usable letters are available to compile.")
-    crops = read_crops(mask_png, page_candidates(extraction, selected))
-    scale = font_scale(crops) if crops else 1
+    outlines = trace_selection(mask_png, extraction, selected)
+    guide = cap_height_guide(outlines, selected, settings)
+    cap_alignment = {"guide": guide, "manual": [], "skipped": []}
     glyphs = {name: TTGlyphPen(None).glyph() for name in (".notdef", "space")}
     advances = {".notdef": (500, 0), "space": (275, 0)}
     mapping = {32: "space"}
     weight_limited = []
-    for char, candidate in selected.items():
-        if "replacement" in candidate:
-            glyph = replacement_outline(candidate)
-        elif char in crops:
-            crop, baseline = crops[char]
-            glyph = trace_glyph(crop, scale, baseline)
-        else:
-            continue
-        if glyph.numberOfContours == 0:
-            continue
+    for char, glyph in outlines.items():
+        metrics = selected[char].get("metrics", {})
+        alignment = align_capital(glyph, char, metrics, guide)
+        if alignment:
+            cap_alignment[alignment].append(char)
         name = f"uni{ord(char):04X}"
-        advance = measure_glyph(glyph, candidate.get("metrics", {}), char)
+        advance = measure_glyph(glyph, metrics, char)
         if settings:
             glyph, advance, limited = style_glyph(glyph, advance, settings)
             if limited:
@@ -216,10 +230,12 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
                             "fullName": f"{family} Regular",
                             "psName": f"{postscript or 'Yoinkfont'}-Regular"})
     builder.setupOS2(sTypoAscender=line_ascent, sTypoDescender=line_descent, sTypoLineGap=gap,
-                     usWinAscent=ascender, usWinDescent=-descender, version=4, fsSelection=0x80)
+                     usWinAscent=ascender, usWinDescent=-descender, version=4, fsSelection=0x80,
+                     sCapHeight=guide or 0)
     builder.setupPost(italicAngle=-slant)
-    bundle = t_bundle(glyphs, mapping, advances, settings.get("t_kerning", 0))
-    pairs = {**bundle, **settings.get("kerning", {})}
+    bundles = automatic_kerning(glyphs, mapping, advances, settings)
+    pairs = {pair: amount for bundle in bundles.values() for pair, amount in bundle.items()}
+    pairs.update(settings.get("kerning", {}))
     applied_kerning = pair_kerning(builder.font, mapping, advances, pairs)
     builder.font.recalcTimestamp = False
     assets = {}
@@ -237,7 +253,9 @@ def compile_font(mask_png: bytes, extraction: dict, family: str = "Yoinkfont Sam
         "characters": character_status,
         "settings": settings,
         "kerning": applied_kerning,
-        "kerning_bundle": bundle,
+        "kerning_bundle": bundles.get("T", {}),
+        "kerning_bundles": bundles,
+        "cap_alignment": cap_alignment,
         "line_height_units": line_ascent - line_descent + gap,
         "weight_limited": weight_limited,
         "sizes": {ext: len(data) for ext, data in assets.items()},

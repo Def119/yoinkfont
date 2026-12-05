@@ -1,6 +1,7 @@
 from io import BytesIO
 import json
 from math import cos, radians, sin, tan
+from string import ascii_letters, digits
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,6 +12,7 @@ from PIL import Image, ImageDraw
 
 from yoinkfont.api import create_app
 from yoinkfont.fixture import sample_page
+from yoinkfont.kerning import DEFAULT_KERNING_BUNDLES
 from yoinkfont.preprocess import png
 from yoinkfont.store import Store
 from yoinkfont.worker import run_next
@@ -542,7 +544,7 @@ def test_font_settings_preview_matches_exports_and_saves_a_revision(tmp_path):
         project = "/v1/projects/" + upload["project_id"]
         settings_url = project + "/settings"
         original = client.get(project + "/glyphs").json()
-        defaults = {"t_kerning": -80}
+        defaults = {"t_kerning": -80, "kerning_bundles": DEFAULT_KERNING_BUNDLES}
         assert client.get(project).json()["font_settings"] == defaults
 
         def preview(settings):
@@ -675,12 +677,13 @@ def test_pair_kerning_previews_exports_and_overrides_the_default_bundle(tmp_path
         bundle = json.loads(draft.headers["X-Yoinkfont-Kerning-Bundle"])
         assert bundle["To"] == -80
         assert all(char not in bundle for char in ("Tb", "Tk", "Tl", "pa"))
-        automatic = {pair: amount for pair, amount in bundle.items() if amount}
+        bundles = json.loads(draft.headers["X-Yoinkfont-Kerning-Bundles"])
+        automatic = {pair: amount for group in bundles.values() for pair, amount in group.items() if amount}
         expected = {**automatic, "To": -100, "aj": 35}
         assert json.loads(draft.headers["X-Yoinkfont-Kerning"]) == expected
         assert client.get(project).json() == state
         neutral = client.post(settings_url + "/preview", json={
-            "revision": 0, "settings": {"letter_spacing": 24, "t_kerning": 0},
+            "revision": 0, "settings": {"letter_spacing": 24, "t_kerning": 0, "kerning_bundles": {}},
         })
         with TTFont(BytesIO(draft.content)) as preview, TTFont(BytesIO(neutral.content)) as baseline:
             assert pairs(preview) == expected
@@ -713,3 +716,92 @@ def test_pair_kerning_previews_exports_and_overrides_the_default_bundle(tmp_path
         assert compile_revision(3)["kerning"]["To"] == -60
         with TTFont(BytesIO(client.get(project + "/assets/ttf?revision=1").content)) as old:
             assert pairs(old)["To"] == -100
+
+
+def test_full_character_sample_applies_p_bundle_and_keeps_straight_q_neutral(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        footers = "capitals,digits_punctuation"
+        image = client.get("/v1/sample", params={"footers": footers}).content
+        upload = client.post("/v1/projects", data={"footers": footers},
+                             files={"image": ("generated-sample.png", image, "image/png")}).json()
+        assert run_next(store)
+        project = "/v1/projects/" + upload["project_id"]
+        draft = client.post(project + "/settings/preview", json={"revision": 0, "settings": {}})
+        assert draft.status_code == 200
+        defaults = json.loads(draft.headers["X-Yoinkfont-Kerning-Bundles"])
+        assert -80 <= defaults["P"]["Po"] < 0
+        assert defaults["P"]["P."] == -80
+        assert defaults["q"]["qu"] == 0
+        assert defaults["I"]["Io"] == 0
+        assert "Pb" not in defaults["P"]
+
+        settings = {"kerning_bundles": {**DEFAULT_KERNING_BUNDLES, "P": -40}, "kerning": {"Po": 0}}
+        saved = client.patch(project + "/settings", json={"revision": 0, "settings": settings})
+        assert saved.json()["font_settings"] == {**settings, "t_kerning": -80}
+        queued = client.post(project + "/compile?revision=1").json()
+        assert run_next(store)
+        report = client.get(queued["status_url"]).json()["result"]
+        assert all(report["characters"][character] == "extracted" for character in ascii_letters + digits)
+        assert report["kerning_bundles"]["P"]["Po"] == report["kerning"]["Pa"] == -40
+        assert "Po" not in report["kerning"]
+        assert report["kerning"]["To"] == -80
+
+
+def test_opt_in_capital_alignment_matches_preview_and_respects_manual_scale(tmp_path):
+    store = Store(tmp_path)
+    with TestClient(create_app(store)) as client:
+        image = client.get("/v1/sample").content
+        upload = client.post("/v1/projects", files={"image": ("page.png", image, "image/png")}).json()
+        assert run_next(store)
+        project = "/v1/projects/" + upload["project_id"]
+
+        def preview(revision, settings):
+            result = client.post(project + "/settings/preview", json={"revision": revision, "settings": settings})
+            assert result.status_code == 200, result.text
+            return result
+
+        def geometry(font, character):
+            name = font.getBestCmap()[ord(character)]
+            glyph = font["glyf"][name]
+            return list(glyph.getCoordinates(font["glyf"])[0]), font["hmtx"][name], glyph.yMax
+
+        default = preview(0, {})
+        assert json.loads(default.headers["X-Yoinkfont-Cap-Alignment"])["guide"] is None
+        estimated = preview(0, {"align_capitals": True})
+        assert 400 <= json.loads(estimated.headers["X-Yoinkfont-Cap-Alignment"])["guide"] <= 1600
+        assert client.get(project).json()["revision"] == 0
+
+        settings = {"align_capitals": True, "cap_height_units": 760}
+        before_manual = preview(0, settings)
+        with TTFont(BytesIO(default.content)) as untouched, TTFont(BytesIO(before_manual.content)) as aligned:
+            assert geometry(aligned, "l") == geometry(untouched, "l")
+            assert geometry(aligned, "L")[1] == geometry(untouched, "L")[1]
+            assert geometry(aligned, "L")[2] == 760
+            assert geometry(untouched, "L")[2] != 760
+            assert geometry(aligned, "C")[2] > 760
+            assert aligned["OS/2"].sCapHeight == 760
+
+        slots = client.get(project + "/glyphs").json()["glyphs"]
+        letter = next(slot for slot in slots if slot["character"] == "L")
+        metrics_url = project + "/glyphs/76/metrics"
+        request = {"revision": 0, "candidate_id": letter["selected"], "metrics": {"scale_percent": 120}}
+        assert client.patch(metrics_url, json=request).json()["revision"] == 1
+        draft = preview(1, settings)
+        manual = preview(1, {})
+        assert json.loads(draft.headers["X-Yoinkfont-Cap-Alignment"])["manual"] == ["L"]
+        with TTFont(BytesIO(draft.content)) as aligned, TTFont(BytesIO(manual.content)) as untouched:
+            assert geometry(aligned, "L") == geometry(untouched, "L")
+
+        assert client.patch(project + "/settings", json={"revision": 1, "settings": settings}).json()["revision"] == 2
+        rendered = client.post(metrics_url + "/preview", json={**request, "revision": 2, "metrics": {}})
+        assert rendered.json()["draft"]["bounds"][3] == 760
+        queued = client.post(project + "/compile?revision=2").json()
+        assert run_next(store)
+        assert client.get(queued["status_url"]).json()["result"]["cap_alignment"]["guide"] == 760
+        for extension in ("ttf", "woff2"):
+            data = client.get(project + f"/assets/{extension}?revision=2").content
+            with TTFont(BytesIO(data)) as font, TTFont(BytesIO(draft.content)) as expected:
+                assert font["OS/2"].sCapHeight == expected["OS/2"].sCapHeight == 760
+                for character in "LTCl":
+                    assert geometry(font, character) == geometry(expected, character)

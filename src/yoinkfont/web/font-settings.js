@@ -6,6 +6,10 @@ export function createFontSettingsEditor(getProject, saveSettings) {
   const save = document.getElementById("save-font-settings");
   const draft = document.getElementById("font-draft");
   const status = document.getElementById("font-draft-status");
+  const alignCaps = document.getElementById("align-capitals");
+  const capHeight = document.getElementById("cap-height");
+  const capTools = document.getElementById("cap-height-tools");
+  const capStatus = document.getElementById("cap-height-status");
   const kerningTools = document.getElementById("kerning-tools");
   const left = document.getElementById("kern-left");
   const right = document.getElementById("kern-right");
@@ -13,19 +17,22 @@ export function createFontSettingsEditor(getProject, saveSettings) {
   const resetPair = document.getElementById("reset-kern-pair");
   const pairList = document.getElementById("kern-pairs");
   const bundlePanel = document.getElementById("kern-bundle");
-  const bundleAmount = document.getElementById("t-kerning");
+  const bundleLetter = document.getElementById("kern-bundle-letter");
+  const bundleAmount = document.getElementById("kern-bundle-amount");
   const bundleList = document.getElementById("kern-bundle-pairs");
   const resetBundle = document.getElementById("reset-kern-bundle");
   const comparison = document.getElementById("kern-comparison");
   const samples = ["kern-off", "kern-on"].map((id) => document.getElementById(id));
   const appliedText = document.getElementById("kern-applied");
   const signed = new Intl.NumberFormat(undefined, {signDisplay: "exceptZero"});
-  const defaultBundle = -80;
+  const defaults = {T: -80, f: -80, r: -80, I: -60, L: -60, P: -80, q: -160, F: -60, V: -60, W: -50, Y: -60};
+  const exampleFollowers = {T: "o", f: "o", r: "o", L: "T", q: "u"};
   const pair = () => left.value + right.value;
   let saved = {};
   let kerning = {};
   let appliedKerning = {};
   let bundleKerning = {};
+  let bundleAmounts = {};
   let previewCurrent = false;
   let available = false;
   let timer;
@@ -39,17 +46,33 @@ export function createFontSettingsEditor(getProject, saveSettings) {
 
   function write(settings) {
     for (const input of inputs) input.value = settings[input.name] ?? input.defaultValue;
+    alignCaps.checked = settings.align_capitals ?? false;
+    capHeight.value = settings.cap_height_units ?? "";
+    capTools.hidden = !alignCaps.checked;
     kerning = {...settings.kerning};
+    bundleAmounts = {T: settings.t_kerning ?? 0, ...settings.kerning_bundles};
+    readBundle();
     readPair();
   }
 
   function read() {
-    if (inputs.some((input) => !input.validity.valid) || (!kerningTools.hidden && !amount.validity.valid)) return null;
-    return {...Object.fromEntries(inputs.map((input) => [input.name, input.valueAsNumber])), kerning};
+    if (inputs.some((input) => !input.validity.valid) || (!kerningTools.hidden && !amount.validity.valid) ||
+        (!bundlePanel.hidden && !bundleAmount.validity.valid) ||
+        (alignCaps.checked && !capHeight.validity.valid)) return null;
+    const {T, ...kerning_bundles} = bundleAmounts;
+    return {...Object.fromEntries(inputs.map((input) => [input.name, input.valueAsNumber])),
+      align_capitals: alignCaps.checked,
+      cap_height_units: capHeight.validity.valid && capHeight.value ? capHeight.valueAsNumber : null,
+      t_kerning: T, kerning_bundles, kerning};
+  }
+
+  function readBundle() {
+    bundleAmount.value = bundleAmounts[bundleLetter.value] ?? 0;
+    resetBundle.disabled = bundleAmount.valueAsNumber === defaults[bundleLetter.value];
   }
 
   function readPair() {
-    amount.value = kerning[pair()] ?? bundleKerning[pair()] ?? 0;
+    amount.value = kerning[pair()] ?? bundleKerning[left.value]?.[pair()] ?? 0;
     updatePairList();
   }
 
@@ -70,13 +93,16 @@ export function createFontSettingsEditor(getProject, saveSettings) {
 
   function updatePairList() {
     resetPair.disabled = !Object.hasOwn(kerning, pair());
-    resetBundle.disabled = bundleAmount.valueAsNumber === defaultBundle;
     const overrides = Object.entries(kerning).sort(([a], [b]) => a.localeCompare(b));
     pairList.replaceChildren(...overrides.map(([key, value]) => pairButton(key, value)));
     pairList.hidden = !pairList.childElementCount;
   }
 
   function changePair() {
+    if ([...bundleLetter.options].some((option) => option.value === left.value) && bundleLetter.value !== left.value) {
+      bundleLetter.value = left.value;
+      readBundle();
+    }
     readPair();
     if (previewCurrent) {
       showPairComparison();
@@ -98,29 +124,43 @@ export function createFontSettingsEditor(getProject, saveSettings) {
     let source = "";
     if (manual) {
       source = adjustment === kerning[selected] ? " Pair override." : " Pair override limited by glyph metrics.";
-    } else if (Object.hasOwn(bundleKerning, selected)) {
-      const requested = bundleAmount.valueAsNumber;
+    } else if (Object.hasOwn(bundleKerning[left.value] || {}, selected)) {
+      const requested = bundleAmounts[left.value];
       if (requested) {
-        source = adjustment === requested ? " From the T bundle." : " T bundle limited by ink clearance.";
+        source = adjustment === requested ? " From the " + left.value + " bundle." : " Bundle limited by shape or clearance.";
       }
-    } else if (selected.startsWith("T") && bundleAmount.valueAsNumber) {
-      source = " Outside the T bundle.";
+    } else if (bundleAmounts[left.value]) {
+      source = " Outside the " + left.value + " bundle.";
     }
     appliedText.textContent = "Applied " + signed.format(adjustment) + " units." + source;
-    bundleList.replaceChildren(...Object.entries(bundleKerning).map(([key, value]) => pairButton(key, value)));
+    const group = bundleLetter.value;
+    const pairs = Object.entries(bundleKerning[group] || {});
+    if (group === "q") {
+      const order = ["qu", "qp"];
+      const rank = (key) => order.includes(key) ? order.indexOf(key) : order.length;
+      pairs.sort(([a], [b]) => rank(a) - rank(b));
+    }
+    bundleList.replaceChildren(...pairs.map(([key, value]) => pairButton(key, value)));
     comparison.hidden = false;
   }
 
   function editPair() {
     if (!amount.validity.valid) return;
-    if (amount.valueAsNumber || Object.hasOwn(bundleKerning, pair())) kerning[pair()] = amount.valueAsNumber;
-    else delete kerning[pair()];
+    if (amount.valueAsNumber || Object.hasOwn(bundleKerning[left.value] || {}, pair())) {
+      kerning[pair()] = amount.valueAsNumber;
+    } else {
+      delete kerning[pair()];
+    }
     updatePairList();
   }
 
   function sameAsSaved(settings) {
     const savedPairs = saved.kerning || {};
+    const savedBundles = {T: saved.t_kerning, ...saved.kerning_bundles};
     return inputs.every(({name, defaultValue}) => settings[name] === (saved[name] ?? Number(defaultValue))) &&
+      settings.align_capitals === (saved.align_capitals ?? false) &&
+      settings.cap_height_units === (saved.cap_height_units ?? null) &&
+      Object.keys(defaults).every((key) => (bundleAmounts[key] ?? 0) === (savedBundles[key] ?? 0)) &&
       Object.keys(settings.kerning).length === Object.keys(savedPairs).length &&
       Object.entries(settings.kerning).every(([key, value]) => savedPairs[key] === value);
   }
@@ -145,17 +185,19 @@ export function createFontSettingsEditor(getProject, saveSettings) {
     abortPreview();
     previewCurrent = false;
     save.disabled = true;
-    resetBundle.disabled = bundleAmount.valueAsNumber === defaultBundle;
+    resetBundle.disabled = bundleAmount.valueAsNumber === defaults[bundleLetter.value];
     const settings = read();
     if (!settings) {
       notice("Enter a value within each field’s range.", true);
       if (!amount.validity.valid) appliedText.textContent = "Enter a value from −200 to 200.";
+      if (!capHeight.validity.valid) capStatus.textContent = "Enter a guide from 400 to 1,600 units.";
       return;
     }
     const {project, revision} = getProject();
     const controller = new AbortController();
     pending = controller;
     notice("Updating preview…");
+    if (settings.align_capitals) capStatus.textContent = "Checking the capital guide…";
     if (!kerningTools.hidden) appliedText.textContent = "Updating spacing…";
     timer = setTimeout(async () => {
       try {
@@ -179,15 +221,24 @@ export function createFontSettingsEditor(getProject, saveSettings) {
         const limited = Number(response.headers.get("X-Yoinkfont-Weight-Limited"));
         notice(limited ? "Weight change reduced for " + limited + (limited === 1 ? " glyph." : " glyphs.") : "");
         appliedKerning = JSON.parse(response.headers.get("X-Yoinkfont-Kerning") || "{}");
-        bundleKerning = JSON.parse(response.headers.get("X-Yoinkfont-Kerning-Bundle") || "{}");
+        bundleKerning = JSON.parse(response.headers.get("X-Yoinkfont-Kerning-Bundles") || "{}");
+        const caps = JSON.parse(response.headers.get("X-Yoinkfont-Cap-Alignment") || "{}");
+        if (settings.align_capitals) {
+          capStatus.textContent = caps.guide
+            ? (settings.cap_height_units === null ? "Estimated guide " : "Guide ") + caps.guide + " units." +
+              (caps.manual?.length ? " Manual scale kept for " + caps.manual.join(", ") + "." : "") +
+              (caps.skipped?.length ? " Large changes skipped for " + caps.skipped.join(", ") + "." : "")
+            : "Too few reliable capitals to estimate a guide. Enter a height to preview.";
+        }
         readPair();
         previewCurrent = true;
         showPairComparison();
-        save.disabled = sameAsSaved(settings);
+        save.disabled = sameAsSaved(settings) || (settings.align_capitals && !caps.guide);
       } catch (error) {
         if (!controller.signal.aborted) {
           notice(error.message, true);
           appliedText.textContent = "Spacing preview unavailable.";
+          if (settings.align_capitals) capStatus.textContent = "Capital preview unavailable.";
         }
       }
     }, delay);
@@ -205,19 +256,31 @@ export function createFontSettingsEditor(getProject, saveSettings) {
     inputs[0].focus({preventScroll: true});
   });
   editor.addEventListener("input", (event) => {
-    if (event.target === left || event.target === right) return;
+    if (event.target === left || event.target === right || event.target === bundleLetter) return;
     if (event.target === amount) editPair();
+    if (event.target === alignCaps) capTools.hidden = !alignCaps.checked;
+    if (event.target === bundleAmount && bundleAmount.validity.valid) {
+      bundleAmounts[bundleLetter.value] = bundleAmount.valueAsNumber;
+    }
     schedule();
   });
   left.addEventListener("change", changePair);
   right.addEventListener("change", changePair);
+  bundleLetter.addEventListener("change", () => {
+    readBundle();
+    left.value = bundleLetter.value;
+    const preferred = exampleFollowers[left.value] || "a";
+    if ([...right.options].some((option) => option.value === preferred)) right.value = preferred;
+    changePair();
+  });
   resetPair.addEventListener("click", () => {
     delete kerning[pair()];
     readPair();
     schedule(0);
   });
   resetBundle.addEventListener("click", () => {
-    bundleAmount.value = defaultBundle;
+    bundleAmounts[bundleLetter.value] = defaults[bundleLetter.value];
+    readBundle();
     schedule(0);
   });
   editor.addEventListener("submit", async (event) => {
@@ -237,7 +300,8 @@ export function createFontSettingsEditor(getProject, saveSettings) {
     open.focus({preventScroll: true});
   });
   document.getElementById("reset-font-settings").addEventListener("click", () => {
-    write({t_kerning: defaultBundle});
+    const {T, ...kerning_bundles} = defaults;
+    write({t_kerning: T, kerning_bundles});
     schedule(0);
   });
 
@@ -250,7 +314,12 @@ export function createFontSettingsEditor(getProject, saveSettings) {
       if (!available) close();
       const choices = characters.filter((character) => /^[!-~]$/.test(character));
       kerningTools.hidden = !choices.length;
-      bundlePanel.hidden = !choices.includes("T");
+      alignCaps.disabled = !choices.some((character) => /^[A-Z]$/.test(character));
+      const availableBundles = Object.keys(defaults).filter((character) => choices.includes(character));
+      const currentBundle = bundleLetter.value;
+      bundlePanel.hidden = !availableBundles.length;
+      bundleLetter.replaceChildren(...availableBundles.map((character) => new Option("After " + character, character)));
+      if (availableBundles.includes(currentBundle)) bundleLetter.value = currentBundle;
       for (const [select, preferred] of [[left, "T"], [right, "o"]]) {
         const current = select.value;
         select.replaceChildren(...choices.map((value) => new Option(value, value)));

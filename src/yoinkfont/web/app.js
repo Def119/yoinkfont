@@ -21,6 +21,17 @@ let compiling = false;
 let metricsPreviewTimer;
 let metricsPreviewRequest;
 const cropEdges = ["crop-left", "crop-top", "crop-right", "crop-bottom"];
+const kerningExamples = [
+  "Today Ta Tc Te Tp Tq Tb Tk Tl",
+  "felt fa fc fe fo fp fq fb fl",
+  "road ra rc re ro rp rq rb rl",
+  "Ia Ic Ie Io Ip Iq Ib Il",
+  "LT LV LW LY Lv Lw La Lo",
+  "Pack Pa Pc Pe Po Pp Pq P.",
+  "quiet qu qa qe qo qp ql qy",
+  "Fa Fe Fo F. Va Ve Vo Wa Wo Ya Yo",
+];
+const capitalExamples = ["Ll Hh Tt Ii Mm Bb Kk", "Oo Cc Aa Qq Jj", "Lake lake Today today"];
 const drawing = createGlyphDrawing(el("glyph-drawing"), refreshReplacementActions);
 const fontSettings = createFontSettingsEditor(() => ({project, revision}), saveFontSettings);
 
@@ -67,6 +78,7 @@ function clearFont(message = "") {
   el("downloads").replaceChildren();
   el("downloads").hidden = el("font-panes").hidden = true;
   el("font-status").textContent = message;
+  refreshKerningExamples();
 }
 
 function reset() {
@@ -96,6 +108,7 @@ function showUnavailableSource(removed) {
   sourceAvailable = false;
   fontSettings.setAvailable([]);
   page = null;
+  refreshKerningExamples();
   hideSelection();
   for (const id of ["source", "mask"]) {
     el(id).hidden = true;
@@ -420,6 +433,7 @@ function showRun(job) {
   el("coverage").textContent = ready + " of " + extraction.glyphs.length + " character slots have candidates.";
   el("compile").disabled = !ready;
   fontSettings.setAvailable(characters);
+  refreshKerningExamples();
   for (const id of ["lines", "words", "warnings"]) el(id).replaceChildren();
   el("selection").textContent = "Choose a line, word, or letter to locate it on the page.";
   extraction.lines.forEach((line, index) => {
@@ -469,13 +483,40 @@ function showRun(job) {
   }
 }
 
+function exampleLines(examples) {
+  const available = report
+    ? Object.keys(report.characters).filter((character) => report.characters[character] !== "missing")
+    : page?.extraction.glyphs.filter((slot) => slot.selected).map((slot) => slot.character) || [];
+  const characters = new Set(available);
+  return examples.map((line) => line.split(" ").filter((word) =>
+    [...word].every((character) => characters.has(character))).join(" ")).filter(Boolean);
+}
+
+function refreshKerningExamples() {
+  el("kerning-examples").disabled = !exampleLines(kerningExamples).length;
+  el("capital-examples").disabled = !exampleLines(capitalExamples).length;
+  el("specimen-kerning-control").hidden =
+    !page?.extraction.glyphs.some((slot) => slot.selected) && !Object.keys(report?.kerning || {}).length;
+}
+
+function loadExamples(examples) {
+  const lines = exampleLines(examples);
+  if (!lines.length) return;
+  el("text").value = lines.join("\n");
+  el("text").rows = Math.max(2, Math.min(lines.length, 8));
+  renderText();
+  el("text").focus({preventScroll: true});
+}
+
 function renderText() {
   for (const id of ["render", "reference", "font-draft"]) {
     const paragraph = el(id);
     paragraph.textContent = el("text").value;
     paragraph.style.fontSize = el("size").value + "px";
   }
-  el("render").style.fontKerning = el("specimen-kerning").checked ? "normal" : "none";
+  const kerning = el("specimen-kerning").checked ? "normal" : "none";
+  el("render").style.fontKerning = el("font-draft").style.fontKerning = kerning;
+  refreshKerningExamples();
   if (report) {
     const gaps = [...new Set([...el("text").value].filter(
       (char) => !/\s/.test(char) && !["extracted", "replaced"].includes(report.characters[char])))];
@@ -502,7 +543,6 @@ async function showFont(job) {
   faces.push(extracted);
   el("render").style.fontFamily = '"' + extracted.family + '", sans-serif';
   el("render").style.lineHeight = result.line_height_units ? result.line_height_units / 1000 : "";
-  el("specimen-kerning-control").hidden = !Object.keys(result.kerning || {}).length;
   el("reference-panel").hidden = true;
   if (reference) {
     document.fonts.add(reference);
@@ -742,6 +782,7 @@ function applyGlyphEdit(reviewed, character, candidate) {
     const characters = reviewed.glyphs.filter((slot) => slot.selected).map((slot) => slot.character);
     const count = characters.length;
     fontSettings.setAvailable(characters);
+    refreshKerningExamples();
     el("coverage").textContent = count + " of " + reviewed.glyphs.length + " character slots have candidates.";
     showLetterSlots(reviewed, count > 0, character, candidate);
   }
@@ -918,6 +959,11 @@ el("cancel-replacement").addEventListener("click", () => {
   el("replace-glyph").focus({preventScroll: true});
 });
 el("text").addEventListener("input", renderText);
+el("kerning-examples").addEventListener("click", () => loadExamples(kerningExamples));
+el("capital-examples").addEventListener("click", () => loadExamples(capitalExamples));
+el("full-character-set").addEventListener("click", () => {
+  for (const input of el("footers").querySelectorAll("input")) input.checked = true;
+});
 el("size").addEventListener("change", renderText);
 el("specimen-kerning").addEventListener("change", renderText);
 el("compile").addEventListener("click", async () => {
@@ -954,16 +1000,19 @@ el("remove").addEventListener("click", async () => {
 try {
   [prompt] = await request("/v1/prompts");
   el("prompt").textContent = prompt.text;
-  el("text").value = prompt.specimen + "\nToday felt extra warm.";
+  el("text").value = prompt.specimen + "\nToday I felt warm on a quiet road.";
   renderText();
   for (const footer of prompt.footers) {
     const label = document.createElement("label");
     const input = document.createElement("input");
     input.type = "checkbox";
     input.value = footer.id;
-    label.append(input, " " + footer.text);
+    const name = document.createElement("strong");
+    name.textContent = footer.id === "capitals" ? "Capitals" : "Digits and punctuation";
+    label.append(input, " ", name, " ", footer.text);
     el("footers").append(label);
   }
+  el("full-character-set").disabled = !prompt.footers.length;
   project = new URLSearchParams(location.search).get("project");
   if (project) await readProject();
 } catch (error) {

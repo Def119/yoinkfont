@@ -22,6 +22,7 @@
           <div>
             <h2>Copy the prompt</h2>
             <p id="prompt">Loading prompt…</p>
+            <button type="button" class="secondary" id="full-character-set" disabled>Use full character set</button>
             <div id="footers"></div>
           </div>
           <form id="upload">
@@ -179,10 +180,18 @@
             <button id="compile" disabled>Compile font</button>
           </div>
         </div>
-        <label for="text">Try new text</label>
+        <div class="headline specimen-text-row">
+          <label for="text">Try new text</label>
+          <button type="button" class="secondary" id="kerning-examples" disabled>Load kerning examples</button>
+        </div>
         <textarea id="text" rows="2">I will remember the little things.
-Today felt extra warm.</textarea>
-        <label class="view-label">Size <select id="size"><option>14</option><option selected>16</option><option>32</option><option>48</option></select> px</label>
+Today I felt warm on a quiet road.</textarea>
+        <div class="specimen-options">
+          <label class="view-label">Size <select id="size"><option>14</option><option selected>16</option><option>32</option><option>48</option></select> px</label>
+          <label id="specimen-kerning-control" class="view-label" hidden>
+            <input id="specimen-kerning" type="checkbox" checked> Kerning
+          </label>
+        </div>
         <form id="font-settings-editor" hidden>
           <fieldset id="font-settings-fields">
             <legend>Font adjustments</legend>
@@ -195,6 +204,19 @@ Today felt extra warm.</textarea>
                   <label>Slant (°) <input name="slant_degrees" type="number" min="-20" max="20" step="1" value="0" required></label>
                 </div>
                 <p class="help font-units">Weight and spacing use font units. Positive slant leans right.</p>
+                <div class="capital-controls">
+                  <label><input id="align-capitals" type="checkbox" aria-controls="cap-height-tools">
+                    Align capitals</label>
+                  <div id="cap-height-tools" hidden>
+                    <div class="bundle-controls">
+                      <label>Cap height (units) <input id="cap-height" type="number" min="400" max="1600"
+                        step="1" placeholder="Auto" aria-describedby="cap-height-help cap-height-status"></label>
+                      <button id="capital-examples" type="button" class="secondary">Load capital examples</button>
+                    </div>
+                    <p id="cap-height-help" class="help">Leave blank to estimate a shared guide from your capitals.</p>
+                    <p id="cap-height-status" class="help" role="status"></p>
+                  </div>
+                </div>
               </div>
               <div>
                 <h3>Live draft</h3>
@@ -206,13 +228,13 @@ Today felt extra warm.</textarea>
               <summary>Pair kerning</summary>
               <div id="kern-bundle" hidden>
                 <div class="bundle-controls">
-                  <label for="t-kerning">T bundle (units)</label>
-                  <input id="t-kerning" name="t_kerning" type="number" min="-200" max="200" step="1" value="0"
-                    required aria-describedby="kern-bundle-help">
+                  <label>Bundle <select id="kern-bundle-letter"></select></label>
+                  <label>Adjustment (units) <input id="kern-bundle-amount" type="number"
+                    min="-200" max="200" step="1" value="0" required aria-describedby="kern-bundle-help"></label>
                   <button id="reset-kern-bundle" class="secondary" type="button">Reset bundle</button>
                 </div>
-                <p id="kern-bundle-help" class="help">The bundle checks rounded letters after T for clearance. Use 0 to turn it off.</p>
-                <div id="kern-bundle-pairs" class="tokens" aria-label="T bundle pair values"></div>
+                <p id="kern-bundle-help" class="help">The bundle checks the shape and clearance of each pair. Use 0 to turn it off.</p>
+                <div id="kern-bundle-pairs" class="tokens" aria-label="Bundle pair values"></div>
               </div>
               <div class="metrics-layout pair-layout">
                 <div>
@@ -245,14 +267,7 @@ Today felt extra warm.</textarea>
           </fieldset>
         </form>
         <div class="panes" id="font-panes" hidden>
-          <article>
-            <div class="headline"><h3>Extracted font</h3>
-              <label id="specimen-kerning-control" class="view-label" hidden>
-                <input id="specimen-kerning" type="checkbox" checked> Kerning
-              </label>
-            </div>
-            <p id="render" class="specimen"></p>
-          </article>
+          <article><h3>Extracted font</h3><p id="render" class="specimen"></p></article>
           <article id="reference-panel" hidden><h3>Reference crops</h3><p id="reference" class="specimen"></p></article>
         </div>
         <p id="font-status" role="status"></p>

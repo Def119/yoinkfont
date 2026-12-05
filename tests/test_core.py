@@ -11,7 +11,8 @@ from yoinkfont.alignment import align_spans
 from yoinkfont.compiler import compile_font, reference_extraction, trace_glyph
 from yoinkfont.extract import extract_page, find_line_spans, merge_runs, place_glyph_baselines, runs
 from yoinkfont.fixture import sample_page
-from yoinkfont.kerning import t_bundle
+from yoinkfont.font_style import align_capital
+from yoinkfont.kerning import checked_bundle
 from yoinkfont.preprocess import ImageIssue, png, prepare_page
 from yoinkfont.prompts import PARAGRAPH, coverage, expected_text
 from yoinkfont.ranking import select_glyph_candidates
@@ -153,6 +154,31 @@ def test_trace_preserves_hole_and_disconnected_ink():
     assert glyph.numberOfContours == 3
 
 
+def test_capital_alignment_preserves_width_and_descender_and_skips_outliers():
+    mask = Image.new("L", (36, 48), 255)
+    draw = ImageDraw.Draw(mask)
+    draw.ellipse((3, 3, 30, 28), fill=0)
+    draw.ellipse((8, 8, 25, 23), fill=255)
+    draw.line((19, 22, 29, 38), fill=0, width=4)
+    glyph = trace_glyph(mask, 20, 30)
+    glyph.recalcBounds(None)
+    original = list(glyph.coordinates)
+    baseline_depth = glyph.yMin
+    assert baseline_depth < 0
+    assert align_capital(glyph, "Q", {}, 1600) == "skipped"
+    assert list(glyph.coordinates) == original
+
+    guide = glyph.yMax + 40
+    assert align_capital(glyph, "Q", {}, guide) is None
+    glyph.recalcBounds(None)
+    assert glyph.yMax > guide
+    assert glyph.yMin == baseline_depth
+    for (before_x, before_y), (after_x, after_y) in zip(original, glyph.coordinates, strict=True):
+        assert before_x == after_x
+        if before_y <= 0:
+            assert before_y == after_y
+
+
 def test_t_bundle_keeps_clearance_with_a_descender_and_a_tall_stroke():
     def polygon(points):
         pen = TTGlyphPen(None)
@@ -176,12 +202,37 @@ def test_t_bundle_keeps_clearance_with_a_descender_and_a_tall_stroke():
     }
     mapping = {ord(char): char for char in glyphs}
     advances = {"T": (520, 0)}
-    assert t_bundle(glyphs, mapping, advances, -80) == {"Ta": -25, "To": -80, "Tp": 0, "Tq": -80}
+    assert checked_bundle(glyphs, mapping, advances, "T", -80) == {"Ta": -25, "To": -80, "Tp": 0, "Tq": -80}
 
     # A user can widen the T spacing to clear the same stroke on recompilation.
     advances["T"] = (560, 0)
-    assert t_bundle(glyphs, mapping, advances, -80)["Tp"] == -30
-    assert t_bundle(glyphs, mapping, advances, 0) == {"Ta": 0, "To": 0, "Tp": 0, "Tq": 0}
+    assert checked_bundle(glyphs, mapping, advances, "T", -80)["Tp"] == -30
+    assert checked_bundle(glyphs, mapping, advances, "T", 0) == {"Ta": 0, "To": 0, "Tp": 0, "Tq": 0}
+
+
+def test_q_bundle_requires_a_rightward_tail_and_checks_the_following_descender():
+    def stroke_shape(points):
+        pen = TTGlyphPen(None)
+        pen.moveTo(points[0])
+        for point in points[1:]:
+            pen.lineTo(point)
+        pen.closePath()
+        return pen.glyph()
+
+    glyphs = {
+        "q": stroke_shape([(0, 500), (400, 500), (400, -150), (700, -150),
+                           (700, -225), (280, -225), (280, 30), (0, 30)]),
+        "u": stroke_shape([(20, 0), (20, 480), (300, 480), (300, 0)]),
+        "j": stroke_shape([(20, -225), (20, 480), (80, 480), (80, -225)]),
+    }
+    mapping = {ord(character): character for character in glyphs}
+    advances = {"q": (735, 0)}
+    result = checked_bundle(glyphs, mapping, advances, "q", -80)
+    assert result["qu"] == -80
+    assert result["qj"] == -35
+    glyphs["q"] = stroke_shape([(0, 500), (400, 500), (400, -225), (280, -225), (280, 30), (0, 30)])
+    advances["q"] = (435, 0)
+    assert checked_bundle(glyphs, mapping, advances, "q", -80) == {"qj": 0, "qq": 0, "qu": 0}
 
 
 def test_glyph_baselines_follow_local_ink_without_lifting_descenders():

@@ -7,12 +7,13 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .compiler import compile_font, preview_glyph_metrics
 from .fixture import sample_page
-from .kerning import T_BUNDLE_PAIRS, inherit_t_kerning
+from .font_style import MAX_CAP_HEIGHT, MIN_CAP_HEIGHT
+from .kerning import DEFAULT_KERNING_BUNDLES, bundle_pair, inherit_kerning_bundles
 from .preprocess import MAX_BYTES
 from .prompts import PROMPT_ID, expected_text, manifest
 from .replacement import DRAWING_BYTES, IMAGE_BYTES, drawing_ink, image_ink, replacement_vector
@@ -53,13 +54,23 @@ class FontSettings(BaseModel):
     letter_spacing: Annotated[StrictInt, Field(ge=-60, le=150)] = 0
     line_height_percent: Annotated[StrictInt, Field(ge=80, le=180)] = 100
     slant_degrees: Annotated[StrictInt, Field(ge=-20, le=20)] = 0
+    align_capitals: StrictBool = False
+    cap_height_units: Annotated[StrictInt, Field(ge=MIN_CAP_HEIGHT, le=MAX_CAP_HEIGHT)] | None = None
     t_kerning: KerningAmount | None = None
+    kerning_bundles: dict[str, KerningAmount] | None = None
     kerning: dict[KerningPair, KerningAmount] = Field(default_factory=dict, max_length=128)
 
     @field_validator("kerning")
     @classmethod
     def omit_neutral_pairs(cls, pairs):
-        return {pair: amount for pair, amount in pairs.items() if amount or pair in T_BUNDLE_PAIRS}
+        return {pair: amount for pair, amount in pairs.items() if amount or bundle_pair(pair)}
+
+    @field_validator("kerning_bundles")
+    @classmethod
+    def known_bundles(cls, bundles):
+        if bundles is not None and bundles.keys() - DEFAULT_KERNING_BUNDLES.keys():
+            raise ValueError("Choose a supported kerning bundle.")
+        return bundles
 
 
 class FontSettingsEdit(BaseModel):
@@ -164,7 +175,7 @@ def create_app(store: Store | None = None) -> FastAPI:
     @app.post("/v1/projects/{project_id}/settings/preview")
     def preview_font_settings(project_id: str, edit: FontSettingsEdit):
         project, reviewed, mask = preview_source(project_id, edit.revision)
-        settings = inherit_t_kerning(edit.settings.model_dump(exclude_defaults=True), project["font_settings"])
+        settings = inherit_kerning_bundles(edit.settings.model_dump(exclude_defaults=True), project["font_settings"])
         try:
             assets, report = compile_font(
                 mask, reviewed, settings=settings, formats=("woff2",),
@@ -176,6 +187,8 @@ def create_app(store: Store | None = None) -> FastAPI:
             "X-Yoinkfont-Weight-Limited": str(len(report["weight_limited"])),
             "X-Yoinkfont-Kerning": json.dumps(report["kerning"], separators=(",", ":")),
             "X-Yoinkfont-Kerning-Bundle": json.dumps(report["kerning_bundle"], separators=(",", ":")),
+            "X-Yoinkfont-Kerning-Bundles": json.dumps(report["kerning_bundles"], separators=(",", ":")),
+            "X-Yoinkfont-Cap-Alignment": json.dumps(report["cap_alignment"], separators=(",", ":")),
             "X-Content-Type-Options": "nosniff",
         })
 
