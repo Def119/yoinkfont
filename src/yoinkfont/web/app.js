@@ -524,10 +524,18 @@ async function saveJoinedPair() {
 }
 
 function showRun(job, reviewed) {
+  let upload;
+  try {
+    const measured = sessionStorage.getItem("yoinkfont-upload:" + job.project);
+    if (measured !== null) upload = Number(measured);
+  } catch {
+    // Browser storage can be disabled.
+  }
   page = {...job.result, extraction: reviewed, automaticExtraction: job.result.extraction,
     joinedCrops: reviewed.joined_crops || {},
-    inspectionTimings: {...job.result.timings_ms, extract: job.result.extraction.elapsed_ms,
-      queue: (job.started - job.queued) * 1000}};
+    inspectionTimings: {upload, queue: Math.max(0, (job.started - job.queued) * 1000),
+      extraction_job: (job.finished - job.started) * 1000,
+      ...job.result.timings_ms, extract: job.result.extraction.elapsed_ms}};
   el("view").value = "original";
   el("view").options[0].textContent = page.perspective_corrected || page.deskew_angle_deg
     ? "Aligned photo" : "Photo";
@@ -1087,9 +1095,15 @@ async function start(useSample) {
     } else {
       data.append("image", file);
     }
+    const uploadStarted = performance.now();
     const created = await request("/v1/projects", {
       method: "POST", headers: {"Idempotency-Key": uploadAttempt.key}, body: data,
     });
+    try {
+      sessionStorage.setItem("yoinkfont-upload:" + created.project_id, String(performance.now() - uploadStarted));
+    } catch {
+      // A blocked timing write must not interrupt a successful upload.
+    }
     uploadAttempt = null;
     project = created.project_id;
     history.replaceState(null, "", "?project=" + project);

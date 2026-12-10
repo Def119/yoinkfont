@@ -13,6 +13,7 @@ const parameterLabels = {
 };
 
 const stageLabels = {
+  upload: "Upload request", extraction_job: "Extraction job",
   orientation: "Decode and resize", perspective: "Perspective", lighting: "Normalize",
   ink_mask: "Ink mask", deskew: "Deskew", encode: "Encode PNGs", extract: "Match glyphs",
   queue: "Extraction queue", compile_queue: "Compile queue", compile: "Compile job",
