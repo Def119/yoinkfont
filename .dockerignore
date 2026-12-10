@@ -4,4 +4,7 @@
 .taste-skill
 .pytest_cache
 .yoinkfont
+node_modules
+build
+dist
 **/__pycache__

@@ -34,6 +34,8 @@ Run the tests or test the extraction engine directly from PowerShell.
 
 From the repository root, start both processes with `docker compose up --build`. The named volume preserves projects across restarts. Stop the services with `docker compose down`.
 
+With Docker running and Python 3 available, run `python scripts/docker_smoke.py` from the repository root. It builds an isolated Compose stack, checks that the testbed assets load, extracts all 34 glyph slots from the generated sample, compiles TTF and WOFF2, and verifies that both downloads are identical after recreating the containers. It removes the smoke containers, image, and volume when finished.
+
 ## Try the testbed
 
 Open [the testbed](http://localhost:8000/) and choose **Try generated sample**. When extraction finishes, open **Prompt matches and letters**, then select a word or letter to locate it on the source page and ink mask. Choose **Compile font**, type a new sentence, compare the automatic and reference fonts, and download TTF, WOFF2, CSS, or the coverage report. A personal photo goes through the same upload endpoint.
