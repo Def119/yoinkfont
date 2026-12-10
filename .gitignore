@@ -1,4 +1,5 @@
 .deps/
+node_modules/
 .venv/
 .taste-skill/
 .pytest_cache/

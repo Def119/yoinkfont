@@ -40,6 +40,8 @@ Open [the testbed](http://localhost:8000/) and choose **Try generated sample**. 
 
 Refresh a project URL to resume viewing its results. Source images expire 24 hours after upload. Use **Delete project** to remove a run and its assets.
 
+The testbed serves the bundled Ant Design tabs locally. When changing `frontend/workspace-tabs.jsx`, run `npm ci` and `npm run build:tabs` from the repository root to rebuild the browser bundle and its license notices.
+
 ## Prototype scope
 
 The initial extractor handles clearly separated letters and known word order. Word matches are proposals derived from the prompt. It withholds assignments when the word count differs and withholds multi-letter words with ambiguous column splits. The generated print fixture verifies the workflow and font formats. Measuring handwriting yield requires real photos. Manual review edits and touching-letter recovery are upcoming phases.

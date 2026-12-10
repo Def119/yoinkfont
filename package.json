@@ -1,0 +1,17 @@
+{
+  "name": "yoinkfont",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build:tabs": "node frontend/build-tabs.mjs"
+  },
+  "dependencies": {
+    "@ant-design/icons": "5.6.1",
+    "antd": "5.29.3",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

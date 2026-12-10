@@ -2,6 +2,7 @@ import {drawMetricsPreview} from "./metrics-preview.js";
 import {createGlyphDrawing} from "./glyph-drawing.js";
 import {createFontSettingsEditor} from "./font-settings.js";
 import {createDiagnosticReruns} from "./diagnostic-reruns.js";
+import {mountWorkspaceTabs} from "./workspace-tabs.bundle.js";
 import {positionBox, renderRunDetails, showWordBoxes} from "./run-inspection.js";
 
 const el = (id) => document.getElementById(id);
@@ -52,8 +53,27 @@ function disableCropActions(disabled) {
   fontSettings.setLocked(disabled);
 }
 
-function notice(message, error = false) {
+const renderWorkspaceTabs = mountWorkspaceTabs(el("workspace-tabs"), navigateWorkspace);
+
+function navigateWorkspace(section) {
+  if (location.hash === "#" + section) return;
+  history.pushState(null, "", "#" + section);
+  showWorkspace();
+  window.scrollTo(0, 0);
+}
+
+function showWorkspace() {
+  const sections = ["capture", "inspect", "specimen"];
+  const fragment = location.hash.slice(1);
+  const selected = sections.includes(fragment) ? fragment
+    : new URLSearchParams(location.search).has("project") ? "inspect" : "capture";
+  renderWorkspaceTabs(selected);
+}
+
+function notice(message, error = false, tone = error ? "error" : "neutral") {
   el("status").textContent = message;
+  el("status").hidden = !message;
+  el("status").dataset.tone = tone;
   el("status").classList.toggle("error", error);
 }
 
@@ -92,6 +112,7 @@ function clearFont(message = "") {
   el("compare-automatic").disabled = false;
   el("downloads").replaceChildren();
   el("downloads").hidden = el("font-panes").hidden = true;
+  el("specimen-empty").hidden = Boolean(message);
   el("font-status").textContent = message;
   refreshKerningExamples();
   if (page) renderRunDetails(page, revision, prompt);
@@ -140,7 +161,7 @@ function showUnavailableSource(removed) {
   resetInspection();
   el("dimensions").textContent = "";
   el("compile").disabled = el("view").disabled = true;
-  notice(removed ? "The source photo was removed." : "The source photo has expired.");
+  notice(removed ? "The source photo was removed." : "The source photo has expired.", false, "warning");
 }
 
 function showSourceRetention(state) {
@@ -549,6 +570,7 @@ function showRun(job, reviewed) {
   if (page.perspective_corrected) geometry.push("Perspective corrected");
   if (page.deskew_angle_deg) geometry.push("Deskew " + page.deskew_angle_deg + "°");
   el("dimensions").textContent = geometry.join(" · ");
+  el("inspect").style.setProperty("--page-ratio", page.width / page.height);
   renderRunDetails(page, revision, prompt);
   const characters = reviewed.glyphs.filter((slot) => slot.selected).map((slot) => slot.character);
   el("compile").disabled = !characters.length;
@@ -559,7 +581,7 @@ function showRun(job, reviewed) {
   if (characters.length) {
     const warning = reviewed.warnings[0];
     notice(warning ? "Extraction complete with warnings. " + warning
-      : "Extraction complete. Inspect a match or compile the font.");
+      : "Extraction complete. Review the glyphs or open the specimen.", false, warning ? "warning" : "success");
   } else {
     const mismatch = reviewed.words.length !== reviewed.expected_words.length;
     const reason = mismatch
@@ -694,6 +716,7 @@ async function showFont(job, {allowEarlier = false} = {}) {
     el("reference-panel").hidden = false;
   }
   el("font-panes").hidden = el("downloads").hidden = false;
+  el("specimen-empty").hidden = true;
   el("downloads").replaceChildren();
   const fontFilename = "yoinkfont-" + activeProject.slice(0, 12);
   const css = '@font-face {\n  font-family: "' + report.family + '";\n  src: url("' + fontFilename +
@@ -1078,6 +1101,7 @@ async function start(useSample) {
   el("submit").disabled = el("sample").disabled = el("remove").hidden = true;
   project = null;
   history.replaceState(null, "", location.pathname);
+  showWorkspace();
   reset();
   notice("Uploading page…");
   try {
@@ -1106,7 +1130,9 @@ async function start(useSample) {
     }
     uploadAttempt = null;
     project = created.project_id;
-    history.replaceState(null, "", "?project=" + project);
+    history.replaceState(null, "", "?project=" + project + "#inspect");
+    showWorkspace();
+    window.scrollTo(0, 0);
     await readProject();
   } catch (error) {
     notice(error.message, true);
@@ -1116,6 +1142,17 @@ async function start(useSample) {
 }
 
 el("upload").addEventListener("submit", (event) => { event.preventDefault(); start(false); });
+window.addEventListener("hashchange", () => {
+  showWorkspace();
+  window.scrollTo(0, 0);
+});
+for (const link of document.querySelectorAll('.brand[href="#capture"], .workspace-next[href="#specimen"]')) {
+  link.addEventListener("click", (event) => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    navigateWorkspace(link.hash.slice(1));
+  });
+}
 el("sample").addEventListener("click", () => start(true));
 el("view").addEventListener("change", showSourceView);
 el("inspection-mode").addEventListener("change", (event) => {
@@ -1197,7 +1234,7 @@ el("compile").addEventListener("click", async () => {
   try {
     const job = await request("/v1/projects/" + project + "/compile?revision=" + revision, {method: "POST"});
     await poll(job.status_url, "Compilation").then(showFont);
-    if (sourceAvailable) notice("Font compiled. Type a new sentence or download the files.");
+    if (sourceAvailable) notice("Font compiled. Type a new sentence or download the files.", false, "success");
   } catch (error) {
     if (!report) el("font-status").textContent = error.message;
     notice(error.message, true);
@@ -1214,12 +1251,14 @@ el("remove").addEventListener("click", async () => {
     await request("/v1/projects/" + project, {method: "DELETE"});
     project = null;
     history.replaceState(null, "", location.pathname);
+    showWorkspace();
     reset();
     el("remove").hidden = true;
     notice("Project deleted.");
   } catch (error) { notice(error.message, true); }
 });
 
+showWorkspace();
 try {
   [prompt] = await request("/v1/prompts");
   el("prompt").textContent = prompt.text;

@@ -8,38 +8,58 @@
   <script src="/static/app.js" type="module"></script>
 </head>
 <body>
-  <header class="bar"><a href="/" class="brand"><strong>Yoinkfont</strong></a><span>Local testbed</span></header>
+  <header class="bar">
+    <a href="#capture" class="brand"><span class="brand-mark" aria-hidden="true">Y</span><strong>Yoinkfont</strong></a>
+    <a class="api-link" href="/docs">API reference</a>
+  </header>
   <div class="frame">
-    <aside>
-      <nav aria-label="Workspace">
-        <a href="#capture">Capture</a><a href="#inspect">Inspect run</a><a href="#specimen">Font specimen</a>
-      </nav>
-    </aside>
-    <main>
+    <main aria-label="Yoinkfont workspace">
+      <div id="workspace-tabs"></div>
+      <p id="status" class="status" role="status" aria-live="polite" hidden></p>
       <section id="capture" aria-labelledby="title">
-        <div class="headline"><h1>Handwriting testbed</h1><a href="/docs">API reference</a></div>
+        <div class="section-heading">
+          <h1 id="title">Handwriting testbed</h1>
+          <p class="help">Turn a photo of your handwriting into a font you can refine and export.</p>
+        </div>
         <div class="capture">
-          <div>
-            <h2>Copy the prompt</h2>
-            <p id="prompt">Loading prompt…</p>
-            <button type="button" class="secondary" id="full-character-set" disabled>Use full character set</button>
-            <div id="footers"></div>
-          </div>
           <form id="upload">
-            <h2>Run an extraction</h2>
-            <p class="help">Use one clear photo of plain, unlined paper.</p>
-            <label for="photo">Handwriting photo</label>
-            <input id="photo" name="image" type="file" accept="image/jpeg,image/png,image/webp">
+            <h2>Upload a page</h2>
+            <p class="help">Write the prompt on plain paper. Photograph the full page in even light.</p>
+            <label class="upload-field" for="photo">
+              <span>Handwriting photo</span>
+              <input id="photo" name="image" type="file" accept="image/jpeg,image/png,image/webp" aria-describedby="photo-formats">
+              <small id="photo-formats">JPEG, PNG, or WebP · up to 12 MiB</small>
+            </label>
             <div class="actions">
               <button type="submit" id="submit" disabled>Upload photo</button>
               <button type="button" id="sample" class="secondary" disabled>Try generated sample</button>
             </div>
           </form>
+          <article class="prompt-sheet">
+            <h2>Copy the prompt</h2>
+            <p id="prompt">Loading prompt…</p>
+            <details class="prompt-options">
+              <summary>Optional character sets</summary>
+              <div id="footers"></div>
+              <button type="button" class="secondary" id="full-character-set" disabled>Use full character set</button>
+            </details>
+          </article>
         </div>
       </section>
       <section id="inspect" aria-labelledby="inspect-title">
-        <div class="headline"><h2 id="inspect-title">Inspect run</h2><button class="secondary" id="remove" hidden>Delete project</button></div>
-        <p id="status" class="status" role="status" aria-live="polite">Choose a photo or run the generated print sample.</p>
+        <div class="headline section-heading">
+          <h1 id="inspect-title">Review extraction</h1>
+          <div class="specimen-actions">
+            <a class="download workspace-next" href="#specimen">Open specimen <span aria-hidden="true">→</span></a>
+            <button class="secondary" id="remove" hidden>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" />
+              </svg>
+              Delete project
+            </button>
+          </div>
+        </div>
         <p id="source-retention" class="help" hidden></p>
         <div id="inspection-controls" class="specimen-options" hidden>
           <label class="view-label">Inspection
@@ -47,7 +67,7 @@
           </label>
           <label class="view-label"><input type="checkbox" id="inspect-word-boxes"> Word boxes</label>
         </div>
-        <div class="panes">
+        <div class="panes review-panes">
           <article>
             <div class="headline"><h3>Source page</h3>
               <label class="view-label">View <select id="view" aria-label="Source view" disabled><option value="original">Photo</option><option value="normalized">Normalized</option></select></label>
@@ -69,52 +89,8 @@
           </article>
         </div>
         <dl id="timings" class="timings" hidden></dl>
-        <details id="run-details" hidden><summary>Run details</summary>
-          <p class="help">Upload request measures browser submission through server acknowledgement. Extraction and compile job times start when the worker claims each job.</p>
-          <dl id="run-metadata" class="timings"></dl>
-          <h3>Extraction parameters</h3>
-          <dl id="run-parameters" class="timings"></dl>
-          <p id="run-parameters-empty" class="help">Parameters were not recorded for this run.</p>
-        </details>
-        <details id="diagnostic-reruns" hidden><summary>Compare an extraction rerun</summary>
-          <form id="diagnostic-form">
-            <label>Minimum local contrast <input id="diagnostic-contrast" type="number" min="1" max="64" step="1" required></label>
-            <button id="diagnostic-submit" type="submit">Rerun extraction</button>
-          </form>
-          <p id="diagnostic-baseline" class="help"></p>
-          <label id="diagnostic-history" hidden>Saved rerun <select id="diagnostic-run"></select></label>
-          <p id="diagnostic-status" class="help" role="status"></p>
-          <div id="diagnostic-comparison" hidden>
-            <div class="specimen-options">
-              <label>Word region <select id="diagnostic-word"></select></label>
-              <a id="diagnostic-report" class="download">Download diagnostic report</a>
-            </div>
-            <label for="diagnostic-text">Comparison text</label>
-            <textarea id="diagnostic-text" rows="2"></textarea>
-            <div class="panes">
-              <article>
-                <h3>Original extraction</h3>
-                <p id="diagnostic-original-summary" class="help"></p>
-                <canvas id="diagnostic-original-mask" class="diagnostic-mask" role="img" aria-label="Original ink in the selected region"></canvas>
-                <p id="diagnostic-original-word" class="help"></p>
-                <p id="diagnostic-original-specimen" class="specimen"></p>
-              </article>
-              <article>
-                <h3>Rerun</h3>
-                <p id="diagnostic-rerun-summary" class="help"></p>
-                <canvas id="diagnostic-rerun-mask" class="diagnostic-mask" role="img" aria-label="Rerun ink in the same region"></canvas>
-                <p id="diagnostic-rerun-word" class="help"></p>
-                <p id="diagnostic-rerun-specimen" class="specimen"></p>
-              </article>
-            </div>
-          </div>
-        </details>
-        <details id="matches" hidden><summary>Prompt matches and letters</summary>
+        <details id="matches" class="expandable-card" open hidden><summary>Prompt matches and letters</summary>
           <p id="coverage"></p>
-          <h3>Detected lines</h3>
-          <div id="lines" class="tokens" aria-label="Detected lines"></div>
-          <h3>Word regions</h3>
-          <div id="words" class="tokens" aria-label="Matched word regions"></div>
           <div id="slots" aria-label="Letter slots">
             <div id="letter-review" hidden>
               <h3>Letters to review</h3>
@@ -229,11 +205,58 @@
             <summary>Excluded crops</summary>
             <div id="excluded-candidates" class="tokens" aria-label="Excluded occurrences"></div>
           </details>
+          <details class="review-regions expandable-card">
+            <summary>Lines and word regions</summary>
+            <h3>Detected lines</h3>
+            <div id="lines" class="tokens" aria-label="Detected lines"></div>
+            <h3>Word regions</h3>
+            <div id="words" class="tokens" aria-label="Matched word regions"></div>
+          </details>
           <div id="warnings"></div>
+        </details>
+        <details id="run-details" class="expandable-card" hidden><summary>Run details</summary>
+          <p class="help">Upload request measures browser submission through server acknowledgement. Extraction and compile job times start when the worker claims each job.</p>
+          <dl id="run-metadata" class="timings"></dl>
+          <h3>Extraction parameters</h3>
+          <dl id="run-parameters" class="timings"></dl>
+          <p id="run-parameters-empty" class="help">Parameters were not recorded for this run.</p>
+        </details>
+        <details id="diagnostic-reruns" class="expandable-card" hidden><summary>Compare an extraction rerun</summary>
+          <form id="diagnostic-form">
+            <label>Minimum local contrast <input id="diagnostic-contrast" type="number" min="1" max="64" step="1" required></label>
+            <button id="diagnostic-submit" type="submit">Rerun extraction</button>
+          </form>
+          <p id="diagnostic-baseline" class="help"></p>
+          <label id="diagnostic-history" hidden>Saved rerun <select id="diagnostic-run"></select></label>
+          <p id="diagnostic-status" class="help" role="status"></p>
+          <div id="diagnostic-comparison" hidden>
+            <div class="specimen-options">
+              <label>Word region <select id="diagnostic-word"></select></label>
+              <a id="diagnostic-report" class="download">Download diagnostic report</a>
+            </div>
+            <label for="diagnostic-text">Comparison text</label>
+            <textarea id="diagnostic-text" rows="2"></textarea>
+            <div class="panes">
+              <article>
+                <h3>Original extraction</h3>
+                <p id="diagnostic-original-summary" class="help"></p>
+                <canvas id="diagnostic-original-mask" class="diagnostic-mask" role="img" aria-label="Original ink in the selected region"></canvas>
+                <p id="diagnostic-original-word" class="help"></p>
+                <p id="diagnostic-original-specimen" class="specimen"></p>
+              </article>
+              <article>
+                <h3>Rerun</h3>
+                <p id="diagnostic-rerun-summary" class="help"></p>
+                <canvas id="diagnostic-rerun-mask" class="diagnostic-mask" role="img" aria-label="Rerun ink in the same region"></canvas>
+                <p id="diagnostic-rerun-word" class="help"></p>
+                <p id="diagnostic-rerun-specimen" class="specimen"></p>
+              </article>
+            </div>
+          </div>
         </details>
       </section>
       <section id="specimen" aria-labelledby="specimen-title">
-        <div class="headline"><h2 id="specimen-title">Font specimen</h2>
+        <div class="headline section-heading"><h1 id="specimen-title">Font specimen</h1>
           <div class="specimen-actions">
             <button id="adjust-font" class="secondary" type="button" aria-controls="font-settings-editor" aria-expanded="false" disabled>Adjust font</button>
             <button id="compile" disabled>Compile font</button>
@@ -353,6 +376,7 @@ Today I felt warm on a quiet road.</textarea>
             </div>
           </fieldset>
         </form>
+        <p id="specimen-empty" class="empty-specimen">Compile the extraction to preview your font and download it.</p>
         <div class="panes" id="font-panes" hidden>
           <article><h3 id="compiled-heading">Extracted font</h3><p id="render" class="specimen"></p></article>
           <article id="automatic-panel" hidden><h3>Automatic font</h3><p id="automatic" class="specimen"></p></article>
