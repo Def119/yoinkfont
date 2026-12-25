@@ -146,11 +146,15 @@ def place_glyph_baselines(glyphs: list[tuple[str, dict]]) -> None:
             item["baseline"] = round(float(np.interp((left + right) / 2, positions, bottoms)))
 
 
-def extract_page(mask_png: bytes, text: str) -> dict:
+def extract_page(mask_png: bytes, text: str, *,
+                 line_spans: list[tuple[int, int]] | None = None,
+                 word_gap_ratio: float = WORD_GAP_HEIGHT_RATIO) -> dict:
     started = perf_counter()
     with Image.open(BytesIO(mask_png)) as page:
         ink = np.asarray(page.convert("L")) < 128
-    line_spans = find_line_spans(ink)
+    guided_lines = line_spans is not None
+    if not guided_lines:
+        line_spans = find_line_spans(ink)
     lines, words, slots = [], [], {char: [] for char in sorted(set("".join(text.split())))}
     detected, strips = [], []
     column_spans, word_gap_limits = [], []
@@ -161,7 +165,7 @@ def extract_page(mask_png: bytes, text: str) -> dict:
         if not strip.any():
             continue
         columns = runs(strip.any(axis=0))
-        word_gap_limit = max(MIN_WORD_GAP, round(height * WORD_GAP_HEIGHT_RATIO))
+        word_gap_limit = max(MIN_WORD_GAP, round(height * word_gap_ratio))
         word_spans = merge_runs(columns, word_gap_limit)
         column_spans.append(columns)
         word_gap_limits.append(word_gap_limit)
@@ -174,9 +178,9 @@ def extract_page(mask_png: bytes, text: str) -> dict:
         strips.append((top, bottom, baseline))
         for left, right in word_spans:
             detected.append((left, top, right, bottom, baseline, None, None))
-    usable_alignment = len(detected) == len(expected)
+    usable_alignment = not guided_lines and len(detected) == len(expected)
     extra_region = None
-    if len(detected) == len(expected) + 1:
+    if not guided_lines and len(detected) == len(expected) + 1:
         region_lengths = [
             len(runs(ink[top:bottom, left:right].any(axis=0)))
             for left, top, right, bottom, *_ in detected
@@ -292,6 +296,6 @@ def extract_page(mask_png: bytes, text: str) -> dict:
         "expected_words": expected,
         "glyphs": glyphs,
         "warnings": warnings,
-        "matching_parameters": {"min_word_gap_px": MIN_WORD_GAP, "word_gap_line_height_ratio": WORD_GAP_HEIGHT_RATIO},
+        "matching_parameters": {"min_word_gap_px": MIN_WORD_GAP, "word_gap_line_height_ratio": word_gap_ratio},
         "elapsed_ms": round((perf_counter() - started) * 1000, 1),
     }

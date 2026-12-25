@@ -4,10 +4,10 @@ from time import sleep, time
 from . import __version__
 from .compiler import compile_automatic_woff2, compile_font, reference_extraction
 from .diagnostics import run_diagnostic
-from .extract import extract_page
 from .fixture import sample_page
 from .preprocess import prepare_page
 from .prompts import PROMPT_ID, expected_text
+from .recovery import extract_photo
 from .store import Store
 
 
@@ -26,7 +26,7 @@ def run_next(store: Store) -> bool:
             assets, result = prepare_page(payload)
             result["engine_version"] = __version__
             result["prompt_id"] = PROMPT_ID
-            result["extraction"] = extract_page(assets["mask"], expected_text(project["footers"]))
+            result["extraction"] = extract_photo(assets, result, expected_text(project["footers"]))
         elif job["kind"] == "diagnostic":
             assets, result = run_diagnostic(store, job, project)
         else:

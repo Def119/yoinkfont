@@ -10,6 +10,7 @@ from .fixture import SampleFixture, sample_page
 from .kerning import DEFAULT_KERNING_BUNDLES, DEFAULT_T_KERNING
 from .preprocess import MAX_BYTES, MIN_LOCAL_CONTRAST, prepare_page, remask_page
 from .prompts import FOOTERS, PROMPT_ID, expected_text
+from .recovery import extract_photo
 
 
 def main():
@@ -45,7 +46,12 @@ def main():
         metadata.update(engine_version=__version__, prompt_id=PROMPT_ID)
         if args.sample:
             metadata["fixture_id"] = f"generated-{args.sample}:{PROMPT_ID}"
-        extraction = extract_page(mask, expected_text(args.footer))
+        text = expected_text(args.footer)
+        if args.min_local_contrast == MIN_LOCAL_CONTRAST:
+            extraction = extract_photo(images, metadata, text)
+            mask = images["mask"]
+        else:
+            extraction = extract_page(mask, text)
         assets, report = compile_font(
             mask, extraction,
             settings={"t_kerning": args.t_kerning, "kerning_bundles": DEFAULT_KERNING_BUNDLES},

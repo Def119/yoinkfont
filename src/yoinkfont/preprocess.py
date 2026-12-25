@@ -41,6 +41,8 @@ def ink_mask(normalized: Image.Image, min_local_contrast: int = MIN_LOCAL_CONTRA
 
 def remask_page(normalized_png: bytes, min_local_contrast: int, parameters: dict) -> tuple[bytes, dict]:
     settings = {**parameters, "min_local_contrast": min_local_contrast}
+    if settings.get("blue_ink_recovery"):
+        settings["blue_ink_recovery"] = False
     settings.setdefault("ink_lightness_limit", INK_LIGHTNESS_LIMIT)
     settings.setdefault("local_blur_radius_px", LOCAL_BLUR_RADIUS)
     started = perf_counter()

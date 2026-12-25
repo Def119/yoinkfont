@@ -51,6 +51,8 @@ def run_diagnostic(store, job, project):
 
     mask, rerun = remask_page(normalized, job["min_local_contrast"], baseline.get("preprocessing_parameters", {}))
     extraction = extract_page(mask, expected_text(project["footers"]))
+    if baseline.get("preprocessing_parameters", {}).get("blue_ink_recovery"):
+        extraction["warnings"].insert(0, "This contrast rerun uses grayscale. The original used blue-ink recovery.")
     font_settings = {"t_kerning": DEFAULT_T_KERNING, "kerning_bundles": DEFAULT_KERNING_BUNDLES}
     before_font, before_metrics = diagnostic_font(original_mask, baseline["extraction"], "Original extraction", font_settings)
     after_font, after_metrics = diagnostic_font(mask, extraction, "Diagnostic rerun", font_settings)

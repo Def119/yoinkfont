@@ -16,6 +16,7 @@ from yoinkfont.kerning import checked_bundle
 from yoinkfont.preprocess import ImageIssue, png, prepare_page
 from yoinkfont.prompts import PARAGRAPH, coverage, expected_text
 from yoinkfont.ranking import select_glyph_candidates
+from yoinkfont.recovery import recover_blue_ink
 from yoinkfont.strokes import group_detached_strokes
 
 
@@ -278,6 +279,20 @@ def test_inset_page_edge_does_not_merge_the_generated_photo():
     assert [word["text"] for word in extraction["words"]] == expected_words
     assert len(extraction["lines"]) == len(baseline["lines"])
     assert selected == 34
+
+
+def test_blue_ink_recovery_preserves_generated_word_order():
+    payload, annotations = sample_page()
+    assets, _ = prepare_page(payload)
+    with Image.open(BytesIO(assets["mask"])) as mask:
+        blue_page = Image.new("RGB", mask.size, (60, 70, 130))
+        blue_page.paste("white", mask=mask)
+    assets["original"] = png(blue_page)
+    recovered = recover_blue_ink(assets, PARAGRAPH)
+    assert recovered is not None
+    _, extraction = recovered
+    assert [word["text"] for word in extraction["words"]] == [word["text"] for word in annotations]
+    assert sum(bool(slot["selected"]) for slot in extraction["glyphs"]) == 34
 
 
 def test_omitted_word_does_not_shift_later_glyphs():

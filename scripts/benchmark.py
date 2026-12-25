@@ -8,11 +8,11 @@ from time import perf_counter
 
 from yoinkfont import __version__
 from yoinkfont.compiler import compile_font
-from yoinkfont.extract import extract_page
 from yoinkfont.fixture import sample_page
 from yoinkfont.kerning import DEFAULT_KERNING_BUNDLES, DEFAULT_T_KERNING
 from yoinkfont.preprocess import MAX_BYTES, prepare_page
 from yoinkfont.prompts import PROMPT_ID, expected_text
+from yoinkfont.recovery import extract_photo
 
 
 def scorecard_rows(path):
@@ -52,10 +52,10 @@ def measure(row, scorecard_dir):
         timings = result["timings_ms"] = {}
         stage = "preprocess"
         started = perf_counter()
-        images, _ = prepare_page(photo)
+        images, metadata = prepare_page(photo)
         timings[stage] = round((perf_counter() - started) * 1000, 1)
         stage = "extract"
-        extraction = extract_page(images["mask"], text)
+        extraction = extract_photo(images, metadata, text)
         timings[stage] = extraction["elapsed_ms"]
         result.update(
             detected_lines=len(extraction["lines"]),
