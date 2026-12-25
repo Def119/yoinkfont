@@ -275,8 +275,6 @@ def test_inset_page_edge_does_not_merge_the_generated_photo():
     extraction = extract_page(assets["mask"], PARAGRAPH)
     selected = sum(bool(slot["selected"]) for slot in extraction["glyphs"])
 
-    if (len(extraction["lines"]), len(extraction["words"]), selected) == (1, 1, 0):
-        pytest.xfail("Inset page edge merges the page into one line and one word region.")
     assert [word["text"] for word in extraction["words"]] == expected_words
     assert len(extraction["lines"]) == len(baseline["lines"])
     assert selected == 34

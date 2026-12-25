@@ -5,7 +5,8 @@ from time import perf_counter
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps, UnidentifiedImageError
 
-from .perspective import rectify_page
+from .extract import find_line_spans, runs
+from .perspective import fit_page_edge, rectify_page
 
 
 MAX_BYTES = 12 * 1024 * 1024
@@ -89,6 +90,45 @@ def estimate_deskew(mask: Image.Image) -> float:
     return angle
 
 
+def isolate_page_edges(original: Image.Image, ink: np.ndarray) -> np.ndarray | None:
+    """Trim supported side borders when the row projection is dominated by one band."""
+    height, width = ink.shape
+    bands = find_line_spans(ink)
+    if len(bands) != 1 or bands[0][1] - bands[0][0] < .60 * height:
+        return None
+
+    def separates_rows(removed):
+        recovered = find_line_spans(ink & ~removed)
+        return len(recovered) >= 2 and max(end - start for start, end in recovered) < .60 * height
+
+    removed = np.zeros_like(ink)
+    # Prefer removing narrow vertical runs before trimming a wider page margin.
+    side_width = round(.08 * width)
+    for mask, border in ((ink, removed), (ink[:, ::-1], removed[:, ::-1])):
+        for left, right in runs(mask[:, :side_width].mean(axis=0) >= .75):
+            if right - left >= 2:
+                border[:, left:right] = True
+    if removed.any() and separates_rows(removed):
+        return removed
+
+    thumbnail = ImageOps.grayscale(original)
+    thumbnail.thumbnail((480, 480), Image.Resampling.BOX)
+    pixels = np.asarray(thumbnail.filter(ImageFilter.GaussianBlur(.8)))
+    for gray, border in ((pixels, removed), (pixels[:, ::-1], removed[:, ::-1]),
+                         (pixels.T, removed.T), (pixels[::-1].T, removed[::-1].T)):
+        rows, columns = border.shape
+        edge = fit_page_edge(gray)
+        if edge is not None:
+            slope, intercept = edge
+            cuts = (slope * np.linspace(0, gray.shape[0] - 1, rows) + intercept)
+            cuts = cuts * columns / gray.shape[1] + round(.015 * columns)
+            if 0 <= cuts.min() and cuts.max() <= .15 * columns:
+                border |= np.arange(columns) < cuts[:, None]
+    if removed.any() and separates_rows(removed):
+        return removed
+    return None
+
+
 def prepare_page(payload: bytes) -> tuple[dict[str, bytes], dict]:
     started = perf_counter()
     try:
@@ -126,6 +166,13 @@ def prepare_page(payload: bytes) -> tuple[dict[str, bytes], dict]:
         mask = Image.fromarray(np.where(ink, 0, 255).astype(np.uint8))
         fraction = float(ink.mean())
     deskewed = perf_counter()
+    border = isolate_page_edges(original, ink)
+    if border is not None:
+        ink &= ~border
+        mask = Image.fromarray(np.where(ink, 0, 255).astype(np.uint8))
+        normalized = Image.fromarray(np.where(border, 255, np.asarray(normalized)))
+        fraction = float(ink.mean())
+    isolated = perf_counter()
     assets = {"original": png(original), "normalized": png(normalized), "mask": png(mask)}
     encoded = perf_counter()
     return (
@@ -136,6 +183,7 @@ def prepare_page(payload: bytes) -> tuple[dict[str, bytes], dict]:
             "ink_fraction": round(fraction, 4),
             "deskew_angle_deg": angle,
             "perspective_corrected": perspective_corrected,
+            "page_edges_isolated": border is not None,
             "preprocessing_parameters": {
                 "max_long_edge_px": MAX_LONG_EDGE,
                 "background_filter_px": BACKGROUND_FILTER,
@@ -151,7 +199,8 @@ def prepare_page(payload: bytes) -> tuple[dict[str, bytes], dict]:
                 "lighting": round((normalized_at - rectified) * 1000, 1),
                 "ink_mask": round((masked - normalized_at) * 1000, 1),
                 "deskew": round((deskewed - masked) * 1000, 1),
-                "encode": round((encoded - deskewed) * 1000, 1),
+                "page_edge_isolation": round((isolated - deskewed) * 1000, 1),
+                "encode": round((encoded - isolated) * 1000, 1),
             },
         },
     )
