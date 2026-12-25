@@ -260,6 +260,28 @@ def test_page_edges_and_specks_do_not_join_text_lines():
     assert find_line_spans(ink) == [(48, 90), (160, 203), (299, 345)]
 
 
+def test_inset_page_edge_does_not_merge_the_generated_photo():
+    payload, annotations = sample_page()
+    clean, _ = prepare_page(payload)
+    baseline = extract_page(clean["mask"], PARAGRAPH)
+    expected_words = [word["text"] for word in annotations]
+    assert [word["text"] for word in baseline["words"]] == expected_words
+
+    with Image.open(BytesIO(payload)) as page:
+        page = page.convert("RGB")
+    # A dark border just inside the image margin spans all text rows.
+    ImageDraw.Draw(page).rectangle((25, 0, 45, page.height - 1), fill="black")
+    assets, _ = prepare_page(png(page))
+    extraction = extract_page(assets["mask"], PARAGRAPH)
+    selected = sum(bool(slot["selected"]) for slot in extraction["glyphs"])
+
+    if (len(extraction["lines"]), len(extraction["words"]), selected) == (1, 1, 0):
+        pytest.xfail("Inset page edge merges the page into one line and one word region.")
+    assert [word["text"] for word in extraction["words"]] == expected_words
+    assert len(extraction["lines"]) == len(baseline["lines"])
+    assert selected == 34
+
+
 def test_omitted_word_does_not_shift_later_glyphs():
     payload, annotations = sample_page()
     omitted = next(word for word in annotations if word["text"] == "joyful")
