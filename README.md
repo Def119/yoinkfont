@@ -36,6 +36,18 @@ From the repository root, start both processes with `docker compose up --build`.
 
 With Docker running and Python 3 available, run `python scripts/docker_smoke.py` from the repository root. It builds an isolated Compose stack, checks that the testbed assets load, extracts all 34 glyph slots from the generated sample, compiles TTF and WOFF2, and verifies that both downloads are identical after recreating the containers. It removes the smoke containers, image, and volume when finished.
 
+## Run the browser smoke test
+
+With the project installed in your active Python environment, run these commands from the repository root.
+
+~~~sh
+python -m pip install playwright
+python -m playwright install chromium
+python scripts/browser_smoke.py
+~~~
+
+If Microsoft Edge is installed, you can skip the Chromium download and run `python scripts/browser_smoke.py --channel msedge`. The script starts a temporary API and worker on a free local port, uses the generated sample, and verifies a saved glyph correction, the reviewed preview, and both downloads.
+
 ## Try the testbed
 
 Open [the testbed](http://localhost:8000/) and choose **Try generated sample**. When extraction finishes, open **Prompt matches and letters**, then select a word or letter to locate it on the source page and ink mask. Choose **Compile font**, type a new sentence, compare the automatic and reference fonts, and download TTF, WOFF2, CSS, or the coverage report. A personal photo goes through the same upload endpoint.
